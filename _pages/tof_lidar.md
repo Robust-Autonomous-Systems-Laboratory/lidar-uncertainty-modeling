@@ -70,6 +70,10 @@ The result is a one-way detection distance reported for a given object. In a sim
 By tracking the horizontal angle ($\theta$) and the vertical angle ($\phi$) each laser pulse was fired from, the 3D position of each detected point can be represented via spherical-to-Cartesian coordinate conversion, resulting in a list of $(X,Y,Z,I)$ coordinates, where $X,Y,Z$ represent the coordinates in 3D space, and $I$ is the point's intensity. These coordinates form the basis of the point cloud we expect from commercial lidar systems.
 
 
+[Sources of lidar range uncertainty]({{ '/uncertainty-components/' | relative_url }}){: .btn .btn--primary}
+[Experiment Details]({{ '/experiment/' | relative_url }}){: .btn .btn--info}
+
+
 
 ## References
 

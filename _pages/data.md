@@ -10,6 +10,7 @@ author_profile: false
 
 <!-- ADD INTRO SECTION HERE -->
 
+## [WIP]
 
 {: .notice--success}
 **Tip:** Minimal Mistakes comes with built-in notice callout boxes! You can use `.notice--info`, `.notice--success`, `.notice--warning`, or `.notice--danger`.
