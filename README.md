@@ -44,7 +44,13 @@ $ python3 main.py
 ### Experiment Configuration File
 This application works off an experiment configuration file created by the practioner to define the test field. This defines planar target locations, sizes, reflectivities, etc. and is necessary for the processor to properly iterate through all targets.
 
-Experiment descriptions are YAML files located in `/cfg`. An example is located in [`/cfg/test1_target_locations.yaml`](/cfg/test1_target_locations.yaml)
+Experiment descriptions are YAML files located in `/cfg`. An example is located in [`/cfg/12_target_test.yaml`](/cfg/12_target_test.yaml). Each target lists:
+
+- `x_target`, `y_target`, `z_target`: its approximate centre in the lidar frame (m). It need only be within about half a metre in range; the face is found around it automatically (see [Target location](#target-location)).
+- `size`: `[width, height]` of the target face (m).
+- `nominal_range` and `reflectivity`: used in the reports, and the reflectivity to separate side-by-side targets.
+
+No extraction volume (`x_extent` etc.) is needed. Older configuration files that list one still load; the extents are ignored.
 
 When ready to process lidar data, select the experiment you wish to process by selecting the "Load Experiment" button.
 
@@ -62,45 +68,83 @@ For example, `test3_vlp16_last.bag` is trial 3 of the `vlp16_last` lidar. Bags t
 Each lidar's [PC2](https://docs.ros.org/en/noetic/api/sensor_msgs/html/msg/PointCloud2.html) topic is detected automatically when its bags publish a single PointCloud2 topic. For lidars that publish several (e.g. iris: `/pcl_combined_layer` and `/scan_line_combined_layer`), select "Select Topic" to choose one; you are asked once per lidar, not once per bag. If a topic has not been chosen, you are prompted when processing starts.
 
 ### Start Processing
-Once all details are set, select the "Start" button to begin target planar processing. Bags are processed one lidar at a time, in trial order, and every target in the experiment is extracted from each bag. Iterative Recursive Least Squares (IRLS) is used to remove noisy target points and trim the outer edges of the planar target surface area due to range binning errors caused by sharp edges. The extracted target points are displayed on the left for visual confirmation, and the control panel shows the current lidar, trial, target, and overall progress.
+Once all details are set, select the "Start" button to begin target planar processing. Bags are processed one lidar at a time, in trial order, and every target in the experiment is extracted from each bag. Each target's face is first located in the bag (see below), then Iterative Recursive Least Squares (IRLS) is used to remove noisy target points and trim the outer edges of the planar target surface area due to range binning errors caused by sharp edges. The control panel shows the current lidar, trial, target, and overall progress.
+
+The display on the left shows the saved face points coloured by return strength (intensity, or reflectance where the lidar reports it) over the points in the surrounding 3 m cube in light grey, seen square-on from the sensor's side, so the face can be checked in the context of its post and the scene around it. The text overlay gives the fit method, where the face was found relative to its listed position, and the trial pose.
+
+#### Target location
+The lidar's pose can change between trials by a few degrees (yaw and pitch), which moves a target at 100 m several metres from its listed position, so targets are not extracted from a fixed volume. When a bag is loaded, every target is located in two passes ([`src/target_locator.py`](/src/target_locator.py)):
+
+1. **Pose.** Each target is searched for in a wide window (±3.5° lateral, ±3° vertical, ±0.75 m range) around its listed position. The faces found for targets with no other target near them give the trial pose: starting from the largest group of faces that agree on one angle, their lateral and vertical offsets are fitted as a constant plus range × tan(yaw / pitch), and inconsistent faces are dropped. If that pose moves the targets by more than half a window (a lidar turned further, such as about 5.8° in one Ruby trial), the search is repeated around it.
+2. **Final.** Every target is searched for again in a narrow window around its listed position corrected by that pose, so targets a few degrees apart are not confused, and each face is given to only one target. With the pose known, the vertical window is only half the target height plus 0.75 m, so the foot of a target's stand is not taken for a face that is not visible.
+
+A face is recognised by its shape on each scan line: a short run of points about the target's width at a common range. Ground, walls and vegetation give runs far wider than a target, or with scattered range, and are discarded. Sparse ground (grass) that missing columns break into target-sized pieces is recognised because the scan line continues at the same range beyond the target's width, whereas beside a face it goes on to the background. For lidars that fire at fixed azimuths (Ruby, Ouster), each run's width is corrected for the column spacing, since a far face spans only two or three columns. Runs that line up vertically are grouped (a target with its post and stand); the face is the top of the group, and the candidate closest to the predicted position, with the expected width, is taken. If no face is found, the target is skipped with the reason rather than fitted to whatever lies near its listed position.
 
 ![Displayed 3D plot of extracted points on target, removing edge points](./artifacts/segmented_target.png)
 
 ### Next Target
 If the target appears correct, select "Next Target" to save target information. After the last target of a bag, the next bag is loaded automatically; a message appears once every bag and target is processed.
 
-If no points fall inside a target's search volume (for example, a target outside a lidar's field of view), the display says so and "Next Target" moves on without saving anything for that target.
+If no target face is found (for example, a target outside a lidar's field of view or too dim to return), or the face cannot be fitted, the display says why, still showing the 3 m around the face or its predicted position, and "Next Target" moves on without saving anything for that target.
 
 ### Auto-Process Remaining
 To process without reviewing each target, select "Auto-Process Remaining". Every remaining target of every remaining bag is extracted and saved, starting from the current position, so you can review a few targets manually first and then let the rest run. Targets with no points are skipped. Select the button again ("Stop Auto-Process") to stop after the current target; the display then shows where processing stopped, and you can continue manually or resume auto-processing.
 
-Each auto-process run writes `auto_process_log_<date>_<time>.csv` to `results/<experiment>/`, listing every lidar/trial/target with whether it was saved or skipped (and why) and the number of points saved, so unreviewed extractions can be audited.
+Each auto-process run writes `auto_process_log_<date>_<time>.csv` to `results/<experiment>/`, listing every lidar/trial/target with whether it was saved or skipped (and why), the number of points saved, where the face was found (`face_x/y/z`, `face_range`, and its offset from the listed position) and the trial's estimated yaw and pitch, so unreviewed extractions can be audited.
 
 ### Saved Results
 Extracted target points are saved to `results/<experiment>/<lidar_name>/<target>/` as `inner_planar_target_points_<##>.csv` and `.vtk`, numbered by the bag's trial number, along with `point_counts_per_scan_<##>.csv`. Re-processing a trial overwrites its files. Each point includes its `calculated_range`, its signed orthogonal distance to the fitted target plane (`plane_distance`), and its offset from the plane measured along its own beam (`range_residual`).
 
-### Process Repeatability
-When all bag files for a given experiment are processed, select the "Process Repeatability" button to generate a repeatability report that evaluates Type A uncertainties for each lidar. A summary CSV and PDF report are stored in `results/<experiment>/`.
+### Statistics
 
-Repeatability s<sub>r</sub> is the standard deviation of each point's `range_residual`: its range offset from the fitted target plane, measured along that point's own beam. This removes the geometric range variation across the face of a target that is not square-on to the lidar, while keeping s<sub>r</sub> in true range units. Range residuals are measured from the point cloud origin, so they assume the sensor sits at that origin. Results saved before `range_residual` was exported are handled by refitting a plane to the saved points.
+Statistics follow a fixed protocol (ISO 5725 repeatability, GUM uncertainty budget, and two-condition hypothesis tests). Two buttons run them:
 
-The report contains:
+- **Evaluate Repeatability**: how repeatable are the repeated, nominally identical trials of one experiment?
+- **Compare to Baseline**: did changing a variable (e.g. weather) shift the measured range, or change its uncertainty, relative to a baseline experiment?
 
-- **Repeatability by target**: one chart per target, titled with the target's name and serial number (plus nominal range and reflectivity), plotting repeatability s<sub>r</sub> (y) against mean distance offset from the target's nominal range in mm (x). Each trial is a small faint dot; each lidar also has one bold marker at its average offset and pooled s<sub>r</sub>, with a horizontal bar spanning ± pooled s<sub>r</sub>. All charts share one s<sub>r</sub> scale, and the x-axis is centred on the nominal distance. Only the lidars listed in `REPORT_CHART_LIDARS` in `src/gui.py` are charted (by default `ouster_2048x10`, `vlp32_strongest`, `ruby` and `iris`); set it to `None` to chart every lidar. If none of the listed lidars are in the results, every lidar is charted and the report says so. Each charted lidar keeps the same colour and marker in every chart and is named in the chart's key. A target with no data from the charted lidars gets a note instead of a chart.
-- **Pooled summary** for each lidar.
-- **Targets**: each target's name, serial number, nominal range, reflectivity, size, and description from the experiment YAML. The serial number is read from a `serial_number` key if present, otherwise from `SN <number>` in `other_info` (e.g. `other_info: Labsphere SN 0121252683`).
-- **Statistics by target**: one table per target, headed with its name, serial number, nominal range and reflectivity, with a row per lidar listing its number of trials, total points, mean range, pooled s<sub>r</sub> (degree-of-freedom weighted within-trial repeatability), trial-to-trial s (standard deviation of the trial mean ranges), and maximum U<sub>95</sub>. Every lidar is included, not only the charted ones. A target with no data says "No points or statistics for this target", and a note under each table names any lidars with no data for that target. These statistics are also saved as `lidar_repeatability_summary_per_target.csv`.
-- **Appendix**: the per-trial breakdown for every lidar, target, and trial.
+#### Trial aggregation
+Each trial (one bag, one lidar, one target) is reduced to one row before any between-trial statistics, so trials with more points do not carry more weight (no pseudoreplication):
 
-An example of this report is located here: [`/results/12_target_test/lidar_repeatability_summary.pdf`](./results/12_target_test/lidar_repeatability_summary.pdf)
+- **Trial mean x<sub>i</sub>**: the unweighted mean of the points' `calculated_range`.
+- **Within-trial SD s<sub>i</sub>**: the standard deviation of each point's `range_residual`, its range offset from the fitted target model measured along its own beam. This removes the geometric range variation across a target that is not square-on to the lidar, while keeping s<sub>i</sub> in true range units. Results saved before `range_residual` was exported are handled by refitting the saved points.
+- **Day**: the local calendar date of the trial's earliest point `timestamp`, used for the day-to-day drift check. Trials with no timestamp are treated as day "unknown" and left out of the drift test.
+
+Trials with n<sub>i</sub> below 25% of the median for that lidar and target are flagged as degraded, and an inverse-variance weighted mean is given in the CSV alongside the unweighted mean.
+
+#### Evaluate Repeatability
+Load the experiment, then select "Evaluate Repeatability". For every lidar and target:
+
+1. **Drift check**: a one-way ANOVA of the trial means grouped by day. When p ≥ 0.05, s<sub>r</sub> is the sample SD of all trial means and s<sub>day</sub> = 0. When p < 0.05, s<sub>r</sub> is the within-day SD and s<sub>day</sub> the between-day variance component (ISO 5725-3).
+2. **Precision**: intermediate precision s<sub>I</sub> = √(s<sub>r</sub>² + s<sub>day</sub>²) (equal to s<sub>r</sub> without drift), with a χ² 95% confidence interval (df = k − 1).
+3. **Repeatability limit**: r = 2.8 · s<sub>I</sub>, the largest difference expected between two independent trials at 95% confidence.
+4. **GUM budget**: u<sub>c</sub> = √(s<sub>r</sub>² + s<sub>day</sub>² + u<sub>spec</sub>² + u<sub>res</sub>²) and U<sub>95</sub> = 2 · u<sub>c</sub>.
+
+The Type B terms come from [`cfg/lidar_type_b_uncertainty.yaml`](/cfg/lidar_type_b_uncertainty.yaml): per lidar, the manufacturer range accuracy ±a (u<sub>spec</sub> = a/√3, rectangular) and the range resolution step (u<sub>res</sub> = step/√12). Values left `null` count as zero, and the report flags that lidar's U<sub>95</sub> as a Type A lower bound.
+
+Outputs in `results/<experiment>/`:
+
+- `repeatability_report.pdf`: method, Type B inputs, precision-vs-range overview, one statistics table per target (k, days, drift p, s<sub>r</sub>, s<sub>day</sub>, s<sub>I</sub> with CI, r, median s<sub>i</sub>, U<sub>95</sub>, fit method), one chart per target (trial means spread by day with ± U<sub>95</sub>, and s<sub>i</sub> per trial), fit failures, and a per-trial appendix. Only the lidars in `REPORT_CHART_LIDARS` in `src/gui.py` are charted (set it to `None` to chart all); tables include every lidar.
+- `repeatability_trials.csv` (one row per trial), `repeatability_summary.csv` (one row per lidar and target), `repeatability_fit_failures.csv`.
+
+An example report is located here: [`/results/12_target_test/repeatability_report.pdf`](./results/12_target_test/repeatability_report.pdf)
+
+#### Compare to Baseline
+Process the changed-condition bags as their own experiment, so their results land in their own `results/<experiment>/` folder. Lidars and targets are matched by name, so keep the lidar names in the bag names and the target names in the experiment YAML the same as in the baseline. Then select "Compare to Baseline" and choose the baseline results folder, then the changed-condition results folder (preselected to the loaded experiment). For every lidar and target in both:
+
+- **Mean shift**: Δ = mean(changed) − mean(baseline), tested with Welch's two-sample t-test (reported with its 95% CI). If either condition's trial means fail a Shapiro-Wilk test or contain an outlier (robust z > 3.5), the Mann-Whitney U test is used instead, with the Hodges-Lehmann median shift. The shift is **statistically significant** when p < 0.05, and **practically significant** when it also exceeds the baseline repeatability limit r.
+- **Run-to-run precision**: Brown-Forsythe test on the trial means, with the ratio s<sub>I,new</sub>/s<sub>I,base</sub> and r<sub>new</sub>.
+- **Within-trial point scatter**: Mann-Whitney U on the trials' s<sub>i</sub> (decides), with Welch's t on ln(s<sub>i</sub>²) alongside.
+- **Updated uncertainty**: U<sub>95</sub> recomputed with the changed condition's s<sub>I</sub>. It is shown in bold where either precision measure increased significantly, i.e. where it replaces the baseline U<sub>95</sub>.
+
+Because both conditions use the same fixture and sensors, Type B errors cancel, so r (not U<sub>95</sub>) is the practical reference. The tests are run at α = 0.05 for every lidar and target with no multiple-comparison correction; the report states how many significant results to expect by chance.
+
+Outputs in the changed-condition folder: `comparison_vs_<baseline>_report.pdf` (decision summary, mean-shift forest plot per lidar, detail tables, per-target charts of both conditions, fit failures), `comparison_vs_<baseline>_results.csv`, and `comparison_vs_<baseline>_trials.csv`.
 
 ## To Do
 Several functional updates are planned for the future of this processing application, including:
 
 - Robust user interface to catch out-of-order errors
 - Expanded data input types, including bag2 and PCDs
-- Option of including user inputted Type B uncertainty to the repeatability report
-- Addition of processing data with an additional variable (i.e. weather) and conduct a t-test against the repeatability report
 
 ## Related
 This processing pipeline __supercedes__ an initial experiment processing architecture, located at https://github.com/Robust-Autonomous-Systems-Laboratory/open-lidar-evaluation

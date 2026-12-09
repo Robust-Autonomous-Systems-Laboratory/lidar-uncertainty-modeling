@@ -1,7 +1,10 @@
 import os
 import json
+import time
 import datetime
+import threading
 import yaml
+import numpy as np
 import pandas as pd
 import pyvista as pv
 from PyQt5 import QtWidgets, QtCore
@@ -9,14 +12,29 @@ from pyvistaqt import QtInteractor
 from pathlib import Path
 
 from .target_processing import (fit_plane_irls, TargetFitError, FIT_METHOD_LABELS,
-                                adjacent_target_reflectivities, separate_by_reflectivity)
+                                adjacent_target_reflectivities, separate_by_reflectivity,
+                                reflectivity_field)
+from .target_locator import BagTargetLocator
 from .rosbag_loader import ROSPointCloudLoader
 from .export_results import save_data
 from .repeatability_processor import LiDARRepeatabilityAnalyzer
+from .comparison_processor import ExperimentComparisonAnalyzer
 from .bag_discovery import discover_bags
 
-# Fewer points than this inside a target's search box is treated as "target not seen"
+# Fewer points than this in a target's crop is treated as "target not seen"
 MIN_TARGET_POINTS = 10
+
+# Target view: the face points coloured by return strength, over the surrounding 3 m cube in grey
+FACE_CMAP = "turbo"
+CONTEXT_COLOR = "lightgrey"
+CONTEXT_OPACITY = 0.6
+# Camera distance (m) in front of the face, on the sensor's side, looking at it along the beam
+VIEW_DISTANCE = 6.0
+
+# Long steps (reading a bag, locating and fitting targets, saving, statistics) run in a worker
+# thread while the window keeps handling events every this many milliseconds, so the desktop
+# does not report the application as not responding
+BUSY_POLL_MS = 50
 
 # Lidars plotted in the report's per-target charts (legend order). Tables always include
 # every lidar. Set to None to chart every lidar.
@@ -26,6 +44,10 @@ REPORT_CHART_LIDARS = ["ouster_2048x10", "vlp32_strongest", "ruby", "iris"]
 # the project directory.
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 EXPERIMENT_START_DIR = PROJECT_DIR / "cfg"
+RESULTS_START_DIR = Path.cwd() / "results"
+
+# Per-lidar Type B inputs (manufacturer accuracy, range resolution) for the GUM budget
+TYPE_B_FILE = PROJECT_DIR / "cfg" / "lidar_type_b_uncertainty.yaml"
 BAG_START_DIR = Path.home() / "data" / "12_target_test"
 
 
@@ -46,9 +68,18 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self.bag_index = 0
         self.current_target_index = 0
         self.processed_cloud = None
+        self.context_cloud = None  # points in the 3 m cube about the current target face
         self.fit_method = self.fit_detail = ""                   # how the current target was fitted
         self.extract_message = self.extract_failure_kind = ""    # why extraction failed, if it did
         self._cloud_cache = None  # (bag path, topic, merged cloud) for the current bag
+        self._locator = None      # BagTargetLocator for the cached bag (target faces and trial pose)
+        self.location = None      # TargetLocation of the current target
+        # Background work (see _run_busy): nesting depth, button states to restore, the
+        # worker's progress note for the status line, and a close requested meanwhile
+        self._busy_depth = 0
+        self._busy_saved_enabled = {}
+        self._busy_note = ""
+        self._close_requested = False
 
         self.setWindowTitle("Lidar Uncertainty Experiment Processor")
         self.resize(1000, 700)
@@ -102,10 +133,20 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self.chk_auto_preview.setChecked(True)
         control_layout.addWidget(self.chk_auto_preview)
 
-        # Added Repeatability button
-        self.btn_process_repeatability = QtWidgets.QPushButton("Process Repeatability")
+        # Statistics: baseline repeatability of repeated trials, and changed-condition comparison
+        control_layout.addSpacing(8)
+        control_layout.addWidget(QtWidgets.QLabel("<b>Statistics</b>"))
+        self.btn_process_repeatability = QtWidgets.QPushButton("Evaluate Repeatability")
+        self.btn_process_repeatability.setToolTip(
+            "Repeatability and GUM uncertainty of the loaded experiment's repeated trials")
         self.btn_process_repeatability.clicked.connect(self.process_repeatability)
         control_layout.addWidget(self.btn_process_repeatability)
+
+        self.btn_compare = QtWidgets.QPushButton("Compare to Baseline")
+        self.btn_compare.setToolTip(
+            "Test whether a changed experiment shifts the measured range or changes its uncertainty")
+        self.btn_compare.clicked.connect(self.compare_to_baseline)
+        control_layout.addWidget(self.btn_compare)
 
         # Progress / status read-out
         self.status_label = QtWidgets.QLabel("No bag directory loaded")
@@ -116,11 +157,89 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         control_layout.addStretch()
 
     def closeEvent(self, event):
-        """Ensure PyVista/VTK interactor releases resources on app close."""
+        """Ensure PyVista/VTK interactor releases resources on app close. While a step is
+        running in the background (or auto-process is on), the close is deferred until it
+        finishes, so the plotter is not torn down under the running code."""
+        if self._busy_depth or self.auto_running:
+            self._close_requested = True
+            self.auto_stop_requested = True
+            self.status_label.setText(self.status_label.text()
+                                      + "<br><b>Closing when the current step finishes...</b>")
+            event.ignore()
+            return
         if hasattr(self, "plotter") and self.plotter is not None:
             self.plotter.clear()
             self.plotter.close()
         event.accept()
+
+    # --- background work ------------------------------------------------------------------
+    def _action_buttons(self) -> tuple:
+        return (self.btn_load_experiment, self.btn_load_bag, self.btn_select_topic, self.btn_start,
+                self.btn_next_target, self.btn_auto_process, self.btn_process_repeatability,
+                self.btn_compare)
+
+    def _set_busy(self, busy: bool):
+        """Disable the buttons while background work runs (Stop stays live during
+        auto-process) and restore them afterwards. Calls may nest."""
+        if busy:
+            self._busy_depth += 1
+            if self._busy_depth == 1:
+                self._busy_saved_enabled = {b: b.isEnabled() for b in self._action_buttons()}
+                for button in self._action_buttons():
+                    button.setEnabled(button is self.btn_auto_process and self.auto_running)
+                QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.BusyCursor)
+            return
+        self._busy_depth -= 1
+        if self._busy_depth == 0:
+            for button, enabled in self._busy_saved_enabled.items():
+                button.setEnabled(enabled)
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self._maybe_close()
+
+    def _maybe_close(self):
+        """Close the window if a close was requested while work was running."""
+        if self._close_requested and not self._busy_depth and not self.auto_running:
+            QtCore.QTimer.singleShot(0, self.close)
+
+    def _run_busy(self, fn, *args, **kwargs):
+        """Run fn(*args, **kwargs) in a worker thread and return its result (or raise its
+        exception), handling window events meanwhile so the window repaints, Stop responds
+        and the desktop does not report the application as not responding.
+
+        fn must not touch Qt widgets. It may set self._busy_note, which is shown under the
+        status text with the elapsed time.
+        """
+        outcome = {}
+
+        def work():
+            try:
+                outcome["value"] = fn(*args, **kwargs)
+            except BaseException as e:  # re-raised in the GUI thread below
+                outcome["error"] = e
+
+        base_text = self.status_label.text()
+        self._busy_note = ""
+        worker = threading.Thread(target=work, name="lidar-gui-worker", daemon=True)
+        start = time.monotonic()
+        self._set_busy(True)
+        try:
+            worker.start()
+            shown = None
+            while worker.is_alive():
+                QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, BUSY_POLL_MS)
+                worker.join(BUSY_POLL_MS / 1000.0)
+                elapsed = int(time.monotonic() - start)
+                note = f"{self._busy_note} ({elapsed} s)" if self._busy_note else ""
+                if note != shown and elapsed >= 1:
+                    self.status_label.setText(f"{base_text}<br><i>{note}</i>" if note else base_text)
+                    shown = note
+        finally:
+            self._set_busy(False)
+        if shown:
+            self.status_label.setText(base_text)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("value")
 
     def load_experiment_file(self):
         options = QtWidgets.QFileDialog.Options()
@@ -237,6 +356,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
 
         self.bag_index = 0
         self.current_target_index = 0
+        self._cloud_cache = self._locator = None  # target faces depend on the experiment loaded
         return bool(self.bag_queue)
 
     def process_targets(self):
@@ -248,7 +368,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
     def next_target(self):
         if self.auto_running or not self.bag_queue or self.bag_index >= len(self.bag_queue):
             return
-        self._save_current_target()
+        self._run_busy(self._save_current_target)
         self._advance()
         self.plot_current_target()
 
@@ -272,6 +392,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                 "trial": bag.trial,
                 "failure_kind": self.extract_failure_kind,
                 "reason": self.extract_message,
+                "trial_pose": self._locator.pose_text() if self._locator else "",
                 "bag": str(bag.path),
                 "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
             }
@@ -296,6 +417,10 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             self.current_target_index = 0
             self.bag_index += 1
 
+    def _locked_during_auto(self) -> tuple:
+        return (self.btn_load_experiment, self.btn_load_bag, self.btn_select_topic, self.btn_start,
+                self.btn_next_target, self.btn_process_repeatability, self.btn_compare)
+
     def toggle_auto_process(self):
         if self.auto_running:
             # Stop takes effect after the current target finishes
@@ -317,8 +442,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self.auto_running = True
         self.auto_stop_requested = False
         self.btn_auto_process.setText("Stop Auto-Process")
-        for button in (self.btn_load_experiment, self.btn_load_bag, self.btn_select_topic,
-                       self.btn_start, self.btn_next_target, self.btn_process_repeatability):
+        for button in self._locked_during_auto():
             button.setEnabled(False)
 
         log_rows = []
@@ -331,7 +455,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                     self._render_current_target(ok, message, spheres=False)
                     self.plotter.render()
                 QtWidgets.QApplication.processEvents()
-                saved = self._save_current_target()  # records the failure when not ok
+                saved = self._run_busy(self._save_current_target)  # records the failure when not ok
                 log_rows.append({
                     "lidar_name": bag.lidar_name,
                     "trial": bag.trial,
@@ -340,15 +464,16 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                     "points": self.processed_cloud.n_points if saved else 0,
                     "fit_method": self.fit_method if saved else "",
                     "detail": self.fit_detail if saved else message,
+                    **self._location_log_fields(),
                     "bag": str(bag.path),
                 })
                 self._advance()
         finally:
             self.auto_running = False
             self.btn_auto_process.setText("Auto-Process Remaining")
-            for button in (self.btn_load_experiment, self.btn_load_bag, self.btn_select_topic,
-                           self.btn_start, self.btn_next_target, self.btn_process_repeatability):
+            for button in self._locked_during_auto():
                 button.setEnabled(True)
+            self.btn_auto_process.setEnabled(True)
 
         stopped = self.auto_stop_requested and self.bag_index < len(self.bag_queue)
         n_saved = sum(r["status"] == "saved" for r in log_rows)
@@ -362,39 +487,112 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             summary += f"\nLog: {log_path}"
         print(summary)
 
+        if self._close_requested:
+            self._maybe_close()
+            return
         # Show where processing paused (or the finished screen) for manual review
         self.plot_current_target()
         if stopped:
             self.status_label.setText(self.status_label.text() + "<br><i>Auto-process stopped here</i>")
 
+    def _location_log_fields(self) -> dict:
+        """Where the current target's face was found and the trial pose, for the auto-process log."""
+        loc, locator = self.location, self._locator
+        fields = {"face_found": bool(loc and loc.found), "face_x": "", "face_y": "", "face_z": "",
+                  "face_range": "", "offset_x": "", "offset_y": "", "offset_z": "",
+                  "trial_yaw_deg": "", "trial_pitch_deg": ""}
+        if locator is not None and locator.pose_refs:
+            fields["trial_yaw_deg"] = round(float(np.degrees(locator.yaw)), 3)
+            fields["trial_pitch_deg"] = round(float(np.degrees(locator.pitch)), 3)
+        if loc is not None and loc.found:
+            fields.update(face_x=round(float(loc.centre[0]), 3), face_y=round(float(loc.centre[1]), 3),
+                          face_z=round(float(loc.centre[2]), 3), face_range=round(loc.range_m, 3),
+                          offset_x=round(float(loc.offset_m[0]), 3), offset_y=round(float(loc.offset_m[1]), 3),
+                          offset_z=round(float(loc.offset_m[2]), 3))
+        return fields
+
+    def _progress(self, prefix: str):
+        """Progress callback for the analyzers (runs in the worker thread: it only sets the
+        note _run_busy shows in the status line)."""
+        def update(done, total):
+            self._busy_note = f"reading trial {done + 1}/{total}"
+        return update
+
+    def _run_analysis(self, prefix: str, run) -> None:
+        """Run an analyzer in the background with the buttons disabled; report the result or the error."""
+        self.status_label.setText(prefix)
+        try:
+            pdf_path = self._run_busy(run, self._progress(prefix))
+        except Exception as e:  # surface any analysis failure to the user instead of the terminal only
+            print(f"{prefix} failed: {e}")
+            self.status_label.setText(f"<b>{prefix} failed</b><br>{e}")
+            QtWidgets.QMessageBox.warning(self, "Analysis failed", str(e))
+            return
+        print(f"Report saved at: {pdf_path}")
+        self.status_label.setText(f"<b>Report saved</b><br><small>{pdf_path}</small>")
+        QtWidgets.QMessageBox.information(self, "Report saved", f"Report saved to:\n{pdf_path}")
+
     def process_repeatability(self):
-        """Handler for processing LiDAR repeatability."""
+        """Baseline repeatability (protocol §1-§3) of the loaded experiment's repeated trials."""
         if not self.experiment_file:
             print("Please select an experiment YAML file first.")
+            self.status_label.setText("Load an experiment first: its results are evaluated")
             return
 
-        exp_stem = Path(self.experiment_file).stem
-        target_dir = Path.cwd() / "results" / exp_stem
+        results_dir = Path.cwd() / "results" / Path(self.experiment_file).stem
+        analyzer = LiDARRepeatabilityAnalyzer(root_dir=str(results_dir), experiment_file=self.experiment_file,
+                                              chart_lidars=REPORT_CHART_LIDARS, type_b_file=str(TYPE_B_FILE))
+        self._run_analysis(f"Evaluating repeatability of {results_dir.name}", analyzer.run)
 
-        print("Processing repeatability analysis...")
-        analyzer = LiDARRepeatabilityAnalyzer(root_dir=str(target_dir), experiment_file=self.experiment_file,
-                                              chart_lidars=REPORT_CHART_LIDARS)
+    def compare_to_baseline(self):
+        """Changed-condition comparison (protocol §4-§5) against a baseline experiment's results.
 
-        # Traverse results directory and compute stats
-        analyzer.scan_and_process()
+        Asks for the baseline results folder, then the changed-condition results folder (preselected
+        to the loaded experiment's results). The report is saved in the changed-condition folder.
+        """
+        options = QtWidgets.QFileDialog.Options() | QtWidgets.QFileDialog.DontUseNativeDialog
+        baseline_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select BASELINE results folder (results/<experiment>)", _start_dir(RESULTS_START_DIR),
+            options=options)
+        if not baseline_dir:
+            return
+        loaded = Path.cwd() / "results" / Path(self.experiment_file).stem if self.experiment_file else None
+        changed_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select CHANGED-CONDITION results folder (results/<experiment>)",
+            _start_dir(loaded if loaded and loaded.is_dir() else RESULTS_START_DIR), options=options)
+        if not changed_dir:
+            return
+        if Path(changed_dir).resolve() == Path(baseline_dir).resolve():
+            QtWidgets.QMessageBox.warning(self, "Same folder", "Choose different baseline and changed folders.")
+            return
 
-        # Export CSV and convert CSV to PDF (saves in experiment directory)
-        csv_path = analyzer.export_summary_csv(str(target_dir / "lidar_repeatability_summary.csv"))
-        pdf_path = analyzer.export_pdf_report(csv_path)
-        print(f"Repeatability report saved at: {pdf_path}")
+        # Target names, ranges and reflectivities: the loaded experiment, else a cfg/<folder name>.yaml
+        experiment_file = self.experiment_file
+        if not experiment_file:
+            for name in (Path(changed_dir).name, Path(baseline_dir).name):
+                candidate = EXPERIMENT_START_DIR / f"{name}.yaml"
+                if candidate.exists():
+                    experiment_file = str(candidate)
+                    break
+
+        analyzer = ExperimentComparisonAnalyzer(baseline_dir, changed_dir, experiment_file=experiment_file,
+                                                type_b_file=str(TYPE_B_FILE), chart_lidars=REPORT_CHART_LIDARS)
+        self._run_analysis(f"Comparing {Path(changed_dir).name} to {Path(baseline_dir).name}", analyzer.run)
 
     def _load_bag_cloud(self, bag, topic):
-        """Read a bag once and reuse its merged cloud for every target."""
-        if self._cloud_cache is None or self._cloud_cache[:2] != (bag.path, topic):
+        """Read a bag once and reuse its merged cloud for every target. Every target's face
+        is located once per bag (see target_locator), which also estimates the trial pose.
+        Runs in the worker thread (see _run_busy): no widget access."""
+        if self._cloud_cache is None or self._cloud_cache[:2] != (bag.path, topic) or self._locator is None:
             print(f"Reading {bag.path.name} ({topic})...")
-            self._cloud_cache = None  # release the previous bag before loading the next
+            self._cloud_cache = self._locator = None  # release the previous bag before loading the next
+            self._busy_note = f"Reading {bag.path.name}"
             cloud = ROSPointCloudLoader(str(bag.path)).read_clouds(topic, True)
             self._cloud_cache = (bag.path, topic, cloud)
+            self._busy_note = "Locating target faces"
+            self._locator = BagTargetLocator(cloud, self.targets)
+            self._locator.locate_all()
+            print(f"{bag.lidar_name} trial {bag.trial}: {self._locator.pose_text()}")
         return self._cloud_cache[2]
 
     def plot_current_target(self):
@@ -414,44 +612,63 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self._render_current_target(ok, message)
 
     def _render_current_target(self, ok: bool, message: str, spheres: bool = True):
-        """Draw the result of the last _extract_current_target() call.
+        """Draw the result of the last _extract_current_target() call: the saved face points
+        coloured by return strength over the surrounding 3 m cube of points in light grey,
+        seen from the sensor's side. When no face was extracted, the cube about the face (or
+        about the predicted position, if no face was found) is still shown.
 
-        :param spheres: render points as spheres (nicer, slower); auto-process passes False
+        :param spheres: render face points as spheres (nicer, slower); auto-process passes False
         """
         self.plotter.clear()
+        context = self.context_cloud
+        if context is not None and context.n_points:
+            self.plotter.add_mesh(context, color=CONTEXT_COLOR, opacity=CONTEXT_OPACITY,
+                                  point_size=2.0, render_points_as_spheres=False,
+                                  label="3 m surroundings")
+        pose = self._locator.pose_text() if self._locator else ""
         if not ok:
             self.plotter.add_text(
-                f"No target points found ({message}).\nNext Target skips without saving.",
-                position="upper_left", font_size=10,
+                f"No target points saved ({message}).\nNext Target skips without saving.\n{pose}",
+                position="upper_left", font_size=9,
             )
+            self._view_along_beam()
             return
 
-        # Render strictly the cleaned planar inliers, coloured by intensity when available
-        color_scalar = (
-            "intensity"
-            if "intensity" in self.processed_cloud.point_data
-            else None
-        )
-
+        field = reflectivity_field(self.processed_cloud.point_data.keys())
         self.plotter.add_mesh(
             self.processed_cloud,
-            scalars=color_scalar,
-            cmap="viridis",
-            point_size=3.0,
+            scalars=field,
+            cmap=FACE_CMAP,
+            point_size=4.0 if spheres else 3.0,
             render_points_as_spheres=spheres,
+            scalar_bar_args={"title": field or "", "vertical": True} if field else None,
+            show_scalar_bar=bool(field),
         )
         self.plotter.add_text(
-            f"Fit: {FIT_METHOD_LABELS.get(self.fit_method, self.fit_method)} ({self.fit_detail})",
+            f"Fit: {FIT_METHOD_LABELS.get(self.fit_method, self.fit_method)} ({self.fit_detail})\n"
+            f"{self.location.summary()}\n{pose}",
             position="upper_left", font_size=9,
         )
-        self.plotter.reset_camera()
+        self._view_along_beam()
+
+    def _view_along_beam(self):
+        """Point the camera at the face (or predicted position) from the sensor's side, so the
+        face is seen square-on with its surroundings around it."""
+        loc = self.location
+        if loc is None or self._locator is None:
+            self.plotter.reset_camera()
+            return
+        focus = loc.centre if loc.found else self._locator.predicted_centre(loc.name)
+        beam = focus / np.linalg.norm(focus)
+        self.plotter.camera_position = [tuple(focus - VIEW_DISTANCE * beam), tuple(focus), (0.0, 0.0, 1.0)]
+        self.plotter.reset_camera_clipping_range()
 
     def _extract_current_target(self) -> tuple[bool, str]:
         """Extract the current target from the current bag into self.processed_cloud.
 
         :return: (success, reason when unsuccessful)
         """
-        self.processed_cloud = None
+        self.processed_cloud = self.context_cloud = self.location = None
         self.fit_method = self.fit_detail = ""
         self.extract_message = self.extract_failure_kind = ""
         bag = self.bag_queue[self.bag_index]
@@ -473,27 +690,28 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             f"Processing {bag.lidar_name} trial {bag.trial}, "
             f"target [{self.current_target_index + 1} / {self.num_targets}]"
         )
+        return self._run_busy(self._extract_target, bag, topic, target_w, target_h)
 
-        x = self.targets[self.target]["x_target"]
-        y = self.targets[self.target]["y_target"]
-        z = self.targets[self.target]["z_target"]
-        x_extent = self.targets[self.target]["x_extent"]
-        y_extent = self.targets[self.target]["y_extent"]
-        z_extent = self.targets[self.target]["z_extent"]
+    def _extract_target(self, bag, topic, target_w, target_h) -> tuple[bool, str]:
+        """Locate, crop and fit self.target in the bag (worker thread: no widget access).
 
-        x_min, x_max = x - (x_extent / 2), x + (x_extent / 2)
-        y_min, y_max = y - (y_extent / 2), y + (y_extent / 2)
-        z_min, z_max = z - (z_extent / 2), z + (z_extent / 2)
-
-        # 1. Fetch raw points inside initial YAML bounding region
+        :return: (success, reason when unsuccessful)
+        """
+        # 1. The target face located in this bag (see target_locator): no search box
         bag_cloud = self._load_bag_cloud(bag, topic)
-        raw_target_subset = bag_cloud.clip_box(
-            bounds=[x_min, x_max, y_min, y_max, z_min, z_max], invert=False
-        )
+        self.location = self._locator.locations[self.target]
+        if len(self.location.context_idx):
+            self.context_cloud = bag_cloud.extract_points(self.location.context_idx, adjacent_cells=False)
+        if not self.location.found:
+            self.extract_failure_kind = "no_target_points"
+            self.extract_message = self.location.message
+            print(f"No target extracted for {self.target}: {self.extract_message}")
+            return False, self.extract_message
+        raw_target_subset = bag_cloud.extract_points(self.location.crop_idx, adjacent_cells=False)
 
         # 2. When an adjacent target has a clearly different reflectivity, keep only the
         #    return-strength class that matches this target (no-op otherwise)
-        n_box = raw_target_subset.n_points
+        n_crop = raw_target_subset.n_points
         raw_target_subset, split_note = separate_by_reflectivity(
             raw_target_subset,
             self.targets[self.target].get("reflectivity"),
@@ -505,8 +723,8 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         # 3. Automatically clean noisy outliers using IRLS plane fitting
         try:
             if raw_target_subset.n_points < MIN_TARGET_POINTS:
-                where = ("after the reflectivity split" if raw_target_subset.n_points < n_box
-                         else "in the search box")
+                where = ("after the reflectivity split" if raw_target_subset.n_points < n_crop
+                         else "around the target face")
                 raise ValueError(f"only {raw_target_subset.n_points} points {where}")
             self.processed_cloud, plane_params = fit_plane_irls(
                 cloud=raw_target_subset,
@@ -526,7 +744,8 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             return False, self.extract_message
 
         self.fit_method = plane_params["fit_method"]
-        self.fit_detail = plane_params["fit_detail"] + (f"; {split_note}" if split_note else "")
+        self.fit_detail = (plane_params["fit_detail"] + (f"; {split_note}" if split_note else "")
+                           + f"; {self.location.summary()}")
         if self.fit_method != "plane":
             print(f"{self.target}: {FIT_METHOD_LABELS.get(self.fit_method, self.fit_method)} fallback "
                   f"({self.fit_detail})")

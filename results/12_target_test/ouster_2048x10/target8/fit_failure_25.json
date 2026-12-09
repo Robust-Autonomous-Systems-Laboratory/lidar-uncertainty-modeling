@@ -3,7 +3,8 @@
   "target": "target8",
   "trial": 25,
   "failure_kind": "fit_failed",
-  "reason": "no coherent target surface: depth scatter sigma 124 mm fills the +/-250 mm search band",
-  "bag": "/home/quin/data/12_target_test/oct_14_2026/test25_ouster_2048x10.bag",
-  "recorded": "2026-11-17T03:47:12"
+  "reason": "no coherent target surface: depth scatter sigma 12.02 cm fills the +/-25.00 cm search band",
+  "trial_pose": "pose: yaw +0.89\u00b0, pitch -0.47\u00b0 (offsets -0.02 m lateral, -0.17 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/oct_14_2026/test25_ouster_2048x10.bag",
+  "recorded": "2026-12-09T01:20:10"
 }

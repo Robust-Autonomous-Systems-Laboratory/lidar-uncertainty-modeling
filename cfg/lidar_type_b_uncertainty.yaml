@@ -1,0 +1,37 @@
+# Type B (non-statistical) standard-uncertainty inputs for the GUM budget, per lidar.
+#
+# Keys are lidar names as they appear in bag file names (test##_<lidar_name>.bag) and in
+# results/<experiment>/<lidar_name>/. A 'default' entry applies to any lidar not listed.
+#
+#   accuracy_m:   manufacturer range accuracy tolerance ±a, in metres.
+#                 Treated as a rectangular distribution: u_spec = a / sqrt(3)
+#   resolution_m: range readout / digitisation step, in metres: u_res = step / sqrt(12)
+#
+# Leave a value null when it is not known. The report then treats that term as zero and
+# flags the lidar's U_95 as a Type A lower bound.
+#
+# Example:
+#   vlp32_strongest:
+#     accuracy_m: 0.03      # ±3 cm from the datasheet
+#     resolution_m: 0.004   # 4 mm range step
+
+default:
+  accuracy_m: null
+  resolution_m: null
+
+iris:
+  accuracy_m: 0.04    # 4 cm, stated as "range precision, 1 sigma at 50m"
+  resolution_m: null
+
+ouster_2048x10:
+  accuracy_m: 0.05    # 5 cm for lambertian targets, 10 cm for retroreflectors
+  resolution_m: 0.001 # 0.1 cm 
+  # Precision: listed for 10% Lambertian, 0.8-1 m = +-1 cm, 1-20 m = +-1.1 cm, 20-50 m = +-3 cm, >50m = +-5 cm
+
+ruby:
+  accuracy_m: 0.03    # 3 cm, same footnote as velodyne
+  resolution_m: null
+
+vlp32_strongest:
+  accuracy_m: 0.03    # 3 cm "varies based on range, temperature, and target reflectivity"
+  resolution_m: null

@@ -2,8 +2,9 @@
   "lidar_id": "ruby",
   "target": "target10",
   "trial": 14,
-  "failure_kind": "no_target_points",
-  "reason": "only 0 points in the search box",
-  "bag": "/home/quin/data/12_target_test/sept_28_2026/test14_ruby.bag",
-  "recorded": "2026-11-17T04:47:26"
+  "failure_kind": "fit_failed",
+  "reason": "no points left after plane fitting",
+  "trial_pose": "pose: yaw +1.64\u00b0, pitch +0.41\u00b0 (offsets -0.11 m lateral, -0.19 m vertical) from 7 target(s) (1 inconsistent target(s) ignored: target8)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_28_2026/test14_ruby.bag",
+  "recorded": "2026-12-08T19:48:38"
 }

@@ -3,7 +3,7 @@
   "target": "target6",
   "trial": 13,
   "failure_kind": "fit_failed",
-  "reason": "no coherent target surface: depth scatter sigma 84 mm fills the +/-250 mm search band",
-  "bag": "/home/quin/data/12_target_test/sept_28_2026/test13_ouster_2048x10.bag",
-  "recorded": "2026-11-17T03:25:17"
+  "reason": "no coherent target surface: depth scatter sigma 8.426 cm fills the +/-25.00 cm search band",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_28_2026/test13_ouster_2048x10.bag",
+  "recorded": "2026-12-08T02:44:08"
 }

@@ -1,0 +1,10 @@
+{
+  "lidar_id": "ruby",
+  "target": "target1",
+  "trial": 2,
+  "failure_kind": "fit_failed",
+  "reason": "no coherent target surface: depth scatter sigma 15.93 cm fills the +/-25.00 cm search band",
+  "trial_pose": "pose: yaw +1.56\u00b0, pitch -0.04\u00b0 (offsets +0.00 m lateral, +0.00 m vertical) from 2 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_24_2026/test2_ruby.bag",
+  "recorded": "2026-12-08T19:32:18"
+}

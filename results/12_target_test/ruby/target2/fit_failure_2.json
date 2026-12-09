@@ -1,0 +1,10 @@
+{
+  "lidar_id": "ruby",
+  "target": "target2",
+  "trial": 2,
+  "failure_kind": "no_target_points",
+  "reason": "no target face: no scan-line run up to 0.73 m wide at a common range within \u00b11.2 m lateral, \u00b11.2 m vertical, \u00b10.60 m range of the pose-corrected position",
+  "trial_pose": "pose: yaw +1.56\u00b0, pitch -0.04\u00b0 (offsets +0.00 m lateral, +0.00 m vertical) from 2 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_24_2026/test2_ruby.bag",
+  "recorded": "2026-12-08T19:32:20"
+}

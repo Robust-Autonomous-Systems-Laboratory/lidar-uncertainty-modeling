@@ -4,6 +4,6 @@
   "trial": 23,
   "failure_kind": "no_target_points",
   "reason": "only 0 points in the search box",
-  "bag": "/home/quin/data/12_target_test/oct_14_2026/test23_vlp32_strongest.bag",
-  "recorded": "2026-11-17T05:57:08"
+  "bag": "/media/quin/onion/NIST/12_target_test/oct_14_2026/test23_vlp32_strongest.bag",
+  "recorded": "2026-12-08T05:30:18"
 }

@@ -4,6 +4,6 @@
   "trial": 8,
   "failure_kind": "fit_failed",
   "reason": "no points left after plane fitting",
-  "bag": "/home/quin/data/12_target_test/sept_27_2026/test8_iris.bag",
-  "recorded": "2026-11-17T02:37:11"
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_27_2026/test8_iris.bag",
+  "recorded": "2026-12-08T01:41:14"
 }

@@ -1,4 +1,3 @@
-from src.rosbag_loader import ROSPointCloudLoader
 import pyvista as pv
 import numpy as np
 
@@ -20,17 +19,6 @@ def fmt_sig(value: float, sig: int = 4) -> str:
 def fmt_cm(value_m: float) -> str:
     """A length in metres as centimetres to 4 significant digits (project reporting convention)."""
     return "—" if value_m is None or not np.isfinite(value_m) else fmt_sig(value_m * 100)
-
-def get_target_in_bounds(bag_path: str, topic_name: str, target_box_bounds: list):
-
-    loader = ROSPointCloudLoader(bag_path)
-    combined_scan = pv.PolyData()
-
-    # get the combined pointcloud of all scans per bag
-    combined_scan = loader.read_clouds(topic_name, True)
-    target_subset = combined_scan.clip_box(bounds=target_box_bounds, invert=False)
-
-    return target_subset
 
 def beam_range_residuals(pts: np.ndarray, centroid: np.ndarray, normal: np.ndarray,
                          min_cos_incidence: float = 1e-3) -> np.ndarray:
@@ -72,6 +60,11 @@ PLANE_MAX_INCIDENCE_DEG = 75.0
 RING_MIN_POINTS = 5
 RING_MIN_AZIMUTHS = 3
 RING_AZIMUTH_GAP = 2e-4  # rad; azimuths closer than this count as the same column
+# A spinning lidar's firings drift between frames in steps finer than RING_AZIMUTH_GAP (the
+# VLP-32C reports 0.01 deg = 1.75e-4 rad), so a channel's accumulated azimuths can chain
+# into one or two "columns" across a whole target. A channel spanning at least this many
+# radians in azimuth still constrains the line model and is line-fitted.
+RING_MIN_AZIMUTH_SPAN = 3e-3
 
 # Fixed-beam fallback for channels with too few azimuth columns for the line model. Far
 # targets on a sparse lidar (e.g. Iris at >= 60 m) are often hit by a single column per scan
@@ -186,7 +179,8 @@ def ring_line_range_residuals(pts: np.ndarray, channels: np.ndarray) -> tuple[np
     n_fitted = n_beams = 0
     for channel in np.unique(channels):
         idx = np.where(channels == channel)[0]
-        if len(idx) < RING_MIN_POINTS or _count_azimuth_columns(azimuth[idx]) < RING_MIN_AZIMUTHS:
+        if len(idx) < RING_MIN_POINTS or (_count_azimuth_columns(azimuth[idx]) < RING_MIN_AZIMUTHS
+                                          and np.ptp(azimuth[idx]) < RING_MIN_AZIMUTH_SPAN):
             residuals[idx], n = _fixed_beam_residuals(ranges[idx], azimuth[idx])
             n_beams += n
             continue
@@ -274,6 +268,11 @@ SCAN_LINE_MIN_COVER = 0.5
 # this multiple of the typical line's (median of >= 3 lines, else the quieter line) are
 # dropped as edge lines. Lines need SCAN_LINE_MIN_POINTS points to be judged.
 SCAN_LINE_MAX_NOISE_RATIO = 2.0
+# A low-noise sensor's lines differ by more than that ratio in ordinary variation (a few mm),
+# so a noisy line must also exceed the typical line's sigma by this much, and noisy lines are
+# not dropped when that would leave fewer than SCAN_LINE_MIN_KEPT lines
+SCAN_LINE_NOISE_MIN_EXCESS = 0.03  # m
+SCAN_LINE_MIN_KEPT = 2
 SCAN_LINE_MIN_POINTS = 10
 # Without a channel field, scan lines are recovered by clustering beam elevation angles;
 # elevations further apart than this start a new line (well below typical channel spacing).
@@ -338,7 +337,8 @@ def _partial_scan_lines(lines: np.ndarray, u: np.ndarray, signed: np.ndarray,
 
     Narrow: kept points span less than SCAN_LINE_MIN_COVER of the widest line (post only).
     Noisy: robust plane-distance sigma of the line's points in the rectangle above
-    SCAN_LINE_MAX_NOISE_RATIO times the typical line's (edge-straddling beams).
+    SCAN_LINE_MAX_NOISE_RATIO times the typical line's and SCAN_LINE_NOISE_MIN_EXCESS above
+    it (edge-straddling beams); none when fewer than SCAN_LINE_MIN_KEPT lines would remain.
     """
     if not np.any(keep):
         return [], []
@@ -357,7 +357,10 @@ def _partial_scan_lines(lines: np.ndarray, u: np.ndarray, signed: np.ndarray,
     if len(sigmas) >= 2:
         values = np.array(list(sigmas.values()))
         typical = np.median(values) if len(values) >= 3 else values.min()
-        noisy = [line for line, sg in sigmas.items() if sg > SCAN_LINE_MAX_NOISE_RATIO * typical]
+        noisy = [line for line, sg in sigmas.items()
+                 if sg > SCAN_LINE_MAX_NOISE_RATIO * typical and sg - typical > SCAN_LINE_NOISE_MIN_EXCESS]
+        if len(widths) - len(narrow) - len(noisy) < SCAN_LINE_MIN_KEPT:
+            noisy = []
     return narrow, noisy
 
 
@@ -423,18 +426,24 @@ def _segment_target(pts, centroid, normal, target_width, target_height, lines=No
 
 
 # --- Reflectivity separation of adjacent targets ---------------------------------------
-# Targets placed side by side at long range are nearly coplanar and a search box (plus the
-# per-lidar frame offset) can hold returns from both. When the experiment config gives an
-# adjacent target a clearly different nominal reflectivity, the box points are split into
-# one class per reflectivity level by their measured return strength before any plane
-# fitting, and only the class whose rank matches this target's reflectivity is kept.
-# Calibrated fields are preferred; raw intensity still ranks targets within one box.
+# Targets placed side by side at long range are nearly coplanar, and the crop around one
+# target's face can hold returns from both. When the experiment config gives an adjacent
+# target a clearly different nominal reflectivity, the cropped points are split into one
+# class per reflectivity level by their measured return strength before any plane fitting,
+# and only the class whose rank matches this target's reflectivity is kept.
+# Calibrated fields are preferred; raw intensity still ranks targets within one crop.
 REFLECTIVITY_FIELDS = ("reflectance", "reflectivity", "intensity")
-ADJACENT_TARGET_MARGIN = 0.5      # m; search boxes grown by this much that overlap are adjacent
+# Targets whose centres are closer than half their two widths plus this gap are adjacent
+ADJACENT_TARGET_GAP = 0.75        # m
 REFLECTIVITY_LEVEL_RATIO = 2.0    # nominal reflectivities this far apart are separable levels
 SPLIT_MIN_CONTRAST = 1.5          # measured median return ratio across a class boundary
 SPLIT_MIN_SEPARABILITY = 0.5      # Otsu between-class / total variance across a boundary
-SPLIT_MIN_FRACTION = 0.02         # smallest class, as a fraction of the box points
+SPLIT_MIN_FRACTION = 0.02         # smallest class, as a fraction of the cropped points
+# The crop is centred on this target's face (target_locator crops a merged pair to the
+# target-wide window nearest the prediction), so this target is most of it. A split that would
+# keep less than this fraction has found something else (Ruby at 100 m: a small saturated patch
+# behind a bright face), not the neighbour, and is not applied.
+SPLIT_MIN_OWN_FRACTION = 0.5
 SPLIT_HIST_BINS = 128
 
 
@@ -443,21 +452,27 @@ def reflectivity_field(field_names) -> str | None:
     return next((name for name in REFLECTIVITY_FIELDS if name in field_names), None)
 
 
-def adjacent_target_reflectivities(targets: dict, name) -> dict:
-    """{other target: nominal reflectivity} for targets whose search boxes, each grown by
-    ADJACENT_TARGET_MARGIN, overlap the search box of target `name` (experiment config)."""
+def adjacent_targets(targets: dict, name) -> list:
+    """Targets whose listed centres (experiment config) are within half the two target
+    widths plus ADJACENT_TARGET_GAP of target `name`: side by side, so their faces can fall
+    in one crop or merge on one scan line."""
     cur = targets[name]
     centre = np.array([cur["x_target"], cur["y_target"], cur["z_target"]], dtype=float)
-    extent = np.array([cur["x_extent"], cur["y_extent"], cur["z_extent"]], dtype=float)
-    neighbours = {}
+    out = []
     for other, cfg in targets.items():
-        if other == name or cfg.get("reflectivity") is None:
+        if other == name:
             continue
         o_centre = np.array([cfg["x_target"], cfg["y_target"], cfg["z_target"]], dtype=float)
-        o_extent = np.array([cfg["x_extent"], cfg["y_extent"], cfg["z_extent"]], dtype=float)
-        if np.all(np.abs(centre - o_centre) <= (extent + o_extent) / 2.0 + 2 * ADJACENT_TARGET_MARGIN):
-            neighbours[other] = float(cfg["reflectivity"])
-    return neighbours
+        if np.linalg.norm(o_centre - centre) <= (cur["size"][0] + cfg["size"][0]) / 2.0 + ADJACENT_TARGET_GAP:
+            out.append(other)
+    return out
+
+
+def adjacent_target_reflectivities(targets: dict, name) -> dict:
+    """{other target: nominal reflectivity} for the targets adjacent to `name`
+    (see adjacent_targets) that list a reflectivity."""
+    return {other: float(targets[other]["reflectivity"]) for other in adjacent_targets(targets, name)
+            if targets[other].get("reflectivity") is not None}
 
 
 def _reflectivity_levels(values) -> list[list[float]]:
@@ -544,7 +559,7 @@ def separate_by_reflectivity(cloud: pv.PolyData, reflectivity, neighbours: dict)
     own_rank = next(i for i, lv in enumerate(levels) if reflectivity in lv)
 
     # Fit one class per level; drop boundaries that are not distinct populations (e.g. a
-    # neighbour that is not in this box) and refit with fewer classes.
+    # neighbour that is not in this crop) and refit with fewer classes.
     for n_classes in range(len(levels), 1, -1):
         cuts = _multilevel_otsu(log_v, n_classes)
         labels = np.searchsorted(cuts, log_v, side="right")
@@ -553,7 +568,7 @@ def separate_by_reflectivity(cloud: pv.PolyData, reflectivity, neighbours: dict)
             break
     else:
         return cloud, (f"no reflectivity split from {', '.join(other_names)} "
-                       f"({field} not bimodal: neighbour not in the search box)")
+                       f"({field} not bimodal: neighbour not in the crop)")
 
     if n_classes == len(levels):
         keep_class = own_rank
@@ -566,6 +581,10 @@ def separate_by_reflectivity(cloud: pv.PolyData, reflectivity, neighbours: dict)
                        f"(only {n_classes} of {len(levels)} {field} levels found)")
 
     keep = labels == keep_class
+    if keep.sum() < SPLIT_MIN_OWN_FRACTION * len(keep):
+        return cloud, (f"no reflectivity split from {', '.join(other_names)} (this target's {field} "
+                       f"class would be only {int(keep.sum())}/{len(keep)} pts: the other class "
+                       f"is not the neighbour)")
     side = ("brightest" if keep_class == n_classes - 1 else
             "dimmest" if keep_class == 0 else f"class {keep_class + 1}/{n_classes}")
     note = (f"reflectivity split from {', '.join(other_names)}: kept {int(keep.sum())}/"
@@ -588,7 +607,7 @@ def _line_of_sight_normal(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 # --- Clutter scan-line retry -------------------------------------------------------------
-# A scan line through vegetation or ground in the search box returns ranges spread over tens
+# A scan line through vegetation or ground in the crop returns ranges spread over tens
 # of centimetres and can outnumber the few lines on a far target, so the IRLS plane locks
 # onto the clutter and the face scatter fills the search band. When the fit fails, scan
 # lines whose own robust range sigma would alone saturate the depth gate (DEPTH_GATE_K *
@@ -623,7 +642,7 @@ def depth_incoherent_scan_lines(cloud: pv.PolyData) -> list:
 
 def fit_plane_irls(cloud: pv.PolyData, **kwargs):
     """Fits the target (see _fit_plane_irls_once). If that fails, drops depth-incoherent
-    clutter scan lines from the search box (see depth_incoherent_scan_lines) and retries;
+    clutter scan lines from the crop (see depth_incoherent_scan_lines) and retries;
     the original error is raised when there are none or the retry also fails."""
     try:
         return _fit_plane_irls_once(cloud, **kwargs)
@@ -658,9 +677,9 @@ def _fit_plane_irls_once(
 ):
     """Fits a plane using IRLS, segments the target face, and computes range residuals.
 
-    The IRLS plane over the search box seeds the segmentation (see _segment_target); the
+    The IRLS plane over the crop seeds the segmentation (see _segment_target); the
     plane is then refitted to the face points alone and the face re-segmented, so clutter
-    in the box does not tilt the final plane. Range residuals use the plane when the face
+    in the crop does not tilt the final plane. Range residuals use the plane when the face
     points are well conditioned, otherwise a per-ring line fit (see target_range_residuals).
     Raises TargetFitError when neither can be fitted.
 
@@ -719,10 +738,10 @@ def _fit_plane_irls_once(
     # Signed orthogonal distance to the plane removes geometric range variation across the
     # target face (e.g. a target not square-on to the lidar), leaving measurement scatter.
     field = channel_field(cloud.point_data.keys())
-    all_channels = np.asarray(cloud.point_data[field]) if field else None
-
-    # Scan lines for post rejection: the channel field, else clustered beam elevations
+    # Scan lines for post rejection and the per-channel fallbacks: the channel field, else
+    # clustered beam elevations (each fixed-elevation beam is one channel)
     scan_lines = _scan_lines(cloud, pts)
+    all_channels = scan_lines
 
     def segment(c, n, exclude=()):
         return _segment_target(pts, c, n, target_width, target_height, scan_lines,
@@ -756,7 +775,7 @@ def _fit_plane_irls_once(
             f"no coherent target surface: depth scatter sigma {fmt_cm(seg_info['sigma'])} cm "
             f"fills the +/-{fmt_cm(FACE_SEARCH_BAND)} cm search band")
 
-    channels = all_channels[inlier_indices] if field else None
+    channels = all_channels[inlier_indices]
     # plane=None: least-squares plane through exactly these points, matching the
     # degrees-of-freedom correction applied to the residuals
     range_residual, method, detail = target_range_residuals(pts[inlier_indices], channels)
@@ -784,7 +803,7 @@ def _fit_plane_irls_once(
         "rmse": np.sqrt(np.mean(final_residuals[inlier_indices] ** 2)),
         "fit_method": method,
         "fit_detail": detail,
-        "channel_field": field,
+        "channel_field": field or "elevation",
         "depth_gate": seg_info["gate"],
         "noise_sigma": seg_info["sigma"],
         "dropped_scan_lines": seg_info["dropped_lines"],

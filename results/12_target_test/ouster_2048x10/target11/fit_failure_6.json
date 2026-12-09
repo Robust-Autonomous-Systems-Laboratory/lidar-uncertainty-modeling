@@ -3,7 +3,8 @@
   "target": "target11",
   "trial": 6,
   "failure_kind": "fit_failed",
-  "reason": "no coherent target surface: depth scatter sigma 90 mm fills the +/-250 mm search band; no reflectivity split from target12 (reflectivity not bimodal: neighbour not in the search box)",
-  "bag": "/home/quin/data/12_target_test/sept_27_2026/test6_ouster_2048x10.bag",
-  "recorded": "2026-11-17T03:10:36"
+  "reason": "no coherent target surface: depth scatter sigma 9.590 cm fills the +/-25.00 cm search band; no reflectivity split from target12 (reflectivity not bimodal: neighbour not in the crop)",
+  "trial_pose": "pose: yaw -0.08\u00b0, pitch -1.09\u00b0 (offsets -0.04 m lateral, -0.03 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_27_2026/test6_ouster_2048x10.bag",
+  "recorded": "2026-12-09T01:02:29"
 }

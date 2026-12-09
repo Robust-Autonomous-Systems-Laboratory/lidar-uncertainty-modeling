@@ -2,8 +2,9 @@
   "lidar_id": "ouster_2048x10",
   "target": "target8",
   "trial": 12,
-  "failure_kind": "no_target_points",
-  "reason": "only 0 points in the search box",
-  "bag": "/home/quin/data/12_target_test/sept_28_2026/test12_ouster_2048x10.bag",
-  "recorded": "2026-11-17T03:23:27"
+  "failure_kind": "fit_failed",
+  "reason": "no coherent target surface: depth scatter sigma 10.57 cm fills the +/-25.00 cm search band",
+  "trial_pose": "pose: yaw +1.81\u00b0, pitch +0.05\u00b0 (offsets -0.09 m lateral, -0.11 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_28_2026/test12_ouster_2048x10.bag",
+  "recorded": "2026-12-09T01:08:52"
 }
