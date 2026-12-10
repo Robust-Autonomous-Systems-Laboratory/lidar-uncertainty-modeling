@@ -217,7 +217,9 @@ def fit_methods_text() -> str:
         f"{RING_MIN_POINTS} points at ≥ {RING_MIN_AZIMUTHS} azimuths per channel), so inter-channel "
         "offsets are excluded. <b>Fixed beam</b>: each repeatedly sampled beam direction (≥ "
         f"{BEAM_MIN_POINTS} hits within {BEAM_MAX_AZIMUTH_SPAN * 1000:.0f} mrad) is fitted by its own "
-        "constant range. If a fit fails, scan lines with a robust range spread of at least "
+        "constant range. Before the model is chosen, scan lines that cross only the target's post, "
+        "straddle its edge, or sit off the plane of the other lines (judged with at least four lines) are "
+        "dropped, and the plane is refitted until the face points stop changing. If a fit fails, scan lines with a robust range spread of at least "
         f"{fmt_cm(CLUTTER_LINE_MIN_SIGMA)} cm are removed and the fit retried once. Trials where no method "
         "fits are excluded and listed under Fit Failures."
     )

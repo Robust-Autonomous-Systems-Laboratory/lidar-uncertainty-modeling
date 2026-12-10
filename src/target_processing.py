@@ -274,6 +274,20 @@ SCAN_LINE_MAX_NOISE_RATIO = 2.0
 SCAN_LINE_NOISE_MIN_EXCESS = 0.03  # m
 SCAN_LINE_MIN_KEPT = 2
 SCAN_LINE_MIN_POINTS = 10
+# A whole scan line can sit off the face plane while being as quiet as the others: an edge
+# line whose beams partly hit something in front of or behind the face (a frame, clamp or
+# stand top), which then tilts the fitted plane. For each line, a plane is fitted to the
+# other lines; the line whose removal leaves the rest most coplanar is the suspect. It is
+# dropped when its median offset from that plane is at least SCAN_LINE_OFFSET_K robust sigmas
+# of the other lines' plane distances and SCAN_LINE_OFFSET_MIN, while the other lines agree
+# with their plane to within SCAN_LINE_OFFSET_CONSENSUS of that offset. Needs
+# SCAN_LINE_OFFSET_MIN_LINES judged lines: with three, any two define a plane and the bad
+# line cannot be told from a good one. A tilted (yawed or pitched) target is a plane through
+# all lines, so it is not affected. One line is dropped per segmentation pass.
+SCAN_LINE_OFFSET_K = 4.0
+SCAN_LINE_OFFSET_MIN = 0.03        # m
+SCAN_LINE_OFFSET_CONSENSUS = 1.0 / 3.0
+SCAN_LINE_OFFSET_MIN_LINES = 4
 # Without a channel field, scan lines are recovered by clustering beam elevation angles;
 # elevations further apart than this start a new line (well below typical channel spacing).
 SCAN_LINE_ELEVATION_GAP = np.radians(0.05)
@@ -364,22 +378,47 @@ def _partial_scan_lines(lines: np.ndarray, u: np.ndarray, signed: np.ndarray,
     return narrow, noisy
 
 
+def _offset_scan_line(pts: np.ndarray, lines: np.ndarray, keep: np.ndarray) -> list:
+    """[line] for the one scan line among the kept points that sits off the plane of the
+    others (see SCAN_LINE_OFFSET_K), else []."""
+    ids = [line for line in np.unique(lines[keep])
+           if np.count_nonzero(keep & (lines == line)) >= SCAN_LINE_MIN_POINTS]
+    if len(ids) < SCAN_LINE_OFFSET_MIN_LINES:
+        return []
+    best = None
+    for line in ids:
+        others = keep & np.isin(lines, ids) & (lines != line)
+        c = pts[others].mean(axis=0)
+        n = np.linalg.svd(pts[others] - c, full_matrices=False)[2][-1]
+        dist = (pts - c) @ n
+        misfit = max(abs(float(np.median(dist[others & (lines == o)]))) for o in ids if o != line)
+        offset = abs(float(np.median(dist[keep & (lines == line)])))
+        if best is None or misfit < best[0]:
+            best = (misfit, line, offset, _robust_sigma(dist[others]))
+    misfit, line, offset, sigma = best
+    if (offset >= max(SCAN_LINE_OFFSET_K * sigma, SCAN_LINE_OFFSET_MIN)
+            and misfit <= SCAN_LINE_OFFSET_CONSENSUS * offset):
+        return [line]
+    return []
+
+
 def _segment_target(pts, centroid, normal, target_width, target_height, lines=None,
-                    inlier_threshold=None, edge_margin=EDGE_MARGIN, max_passes=3,
+                    inlier_threshold=None, edge_margin=EDGE_MARGIN, max_passes=4,
                     exclude_lines=()):
     """Indices of the points on the target face.
 
     :param lines: per-point scan-line id (channel field or elevation_scan_lines), or None.
-        Lines that only cross a mounting post (narrow) or straddle a target edge (noisy)
-        are dropped and the face is located again without them, so they cannot pull the
-        target rectangle off the face or inflate the depth gate.
+        Lines that only cross a mounting post (narrow), straddle a target edge (noisy) or
+        sit off the plane of the other lines (offset, see _offset_scan_line) are dropped and
+        the face is located again without them, so they cannot pull the target rectangle off
+        the face, tilt the plane or inflate the depth gate.
     :param exclude_lines: scan lines already identified as post / edge lines
     :param inlier_threshold: fixed depth gate (m); None sizes it from the measured noise
     :return: (indices into pts, signed plane distance of every point, info dict)
     """
     signed = (pts - centroid) @ normal
     info = {"gate": float("nan"), "sigma": float("nan"), "dropped_lines": 0, "saturated": False,
-            "dropped_ids": [], "dropped_narrow": 0, "dropped_noisy": 0}
+            "dropped_ids": [], "dropped_narrow": 0, "dropped_noisy": 0, "dropped_offset": 0}
     candidates = np.abs(signed) <= FACE_SEARCH_BAND
     dropped = list(exclude_lines) if lines is not None else []
     if dropped:
@@ -407,12 +446,16 @@ def _segment_target(pts, centroid, normal, target_width, target_height, lines=No
 
         narrow, noisy = (_partial_scan_lines(lines, u, signed, in_rect, keep)
                          if lines is not None else ([], []))
-        if not narrow and not noisy:
+        # Offset lines are judged only once no narrow or noisy line is left to distort the face
+        offset = (_offset_scan_line(pts, lines, keep)
+                  if lines is not None and not narrow and not noisy else [])
+        if not narrow and not noisy and not offset:
             break
-        dropped += narrow + noisy
+        dropped += narrow + noisy + offset
         info["dropped_narrow"] += len(narrow)
         info["dropped_noisy"] += len(noisy)
-        candidates &= ~np.isin(lines, narrow + noisy)
+        info["dropped_offset"] += len(offset)
+        candidates &= ~np.isin(lines, narrow + noisy + offset)
         if not np.any(candidates):
             keep = candidates
             break
@@ -673,13 +716,15 @@ def _fit_plane_irls_once(
     target_width: float = 0.5,
     target_height: float = 0.5,
     edge_margin: float = EDGE_MARGIN,
-    refine_iters: int = 2,
+    refine_iters: int = 6,
 ):
     """Fits a plane using IRLS, segments the target face, and computes range residuals.
 
     The IRLS plane over the crop seeds the segmentation (see _segment_target); the
-    plane is then refitted to the face points alone and the face re-segmented, so clutter
-    in the crop does not tilt the final plane. Range residuals use the plane when the face
+    plane is then refitted to the face points alone and the face re-segmented, until the
+    face points stop changing (at most refine_iters times), so clutter in the crop does not
+    tilt the final plane. A crop half covered by another surface tilts the seed plane, and the
+    face then climbs onto the target one scan line per refit. Range residuals use the plane when the face
     points are well conditioned, otherwise a per-ring line fit (see target_range_residuals).
     Raises TargetFitError when neither can be fitted.
 
@@ -687,6 +732,7 @@ def _fit_plane_irls_once(
         DEPTH_GATE_K robust sigmas of the measured plane-distance noise
     :param target_width, target_height: physical target size (m)
     :param edge_margin: trimmed from each side of the target rectangle (m)
+    :param refine_iters: most plane refits to the face points (stops early once stable)
     """
     pts = cloud.points.astype(float)
     n_points = pts.shape[0]
@@ -754,7 +800,10 @@ def _fit_plane_irls_once(
             break
         centroid = face.mean(axis=0)
         normal = np.linalg.svd(face - centroid, full_matrices=False)[2][-1]
+        previous = inlier_indices
         inlier_indices, signed_residuals, seg_info = segment(centroid, normal)
+        if np.array_equal(inlier_indices, previous):
+            break
 
     # --- Step 4: fit method selection ---
     # If the face points are collinear (one scan line), the IRLS normal is arbitrary and
@@ -786,6 +835,8 @@ def _fit_plane_irls_once(
     detail += f"; {len(inlier_indices)} face pts, depth gate \u00b1{fmt_cm(seg_info['gate'])} cm"
     if seg_info["dropped_lines"]:
         detail += f", dropped {seg_info['dropped_lines']} post/edge scan line(s)"
+        if seg_info["dropped_offset"]:
+            detail += f" ({seg_info['dropped_offset']} off the face plane)"
     final_residuals = np.abs(signed_residuals)
 
     output_cloud = cloud.copy()
@@ -811,3 +862,104 @@ def _fit_plane_irls_once(
     }
 
     return target_cloud, plane_params
+
+
+# --- Range step check ---------------------------------------------------------------------
+# Some faces come back at two range levels: blocks of neighbouring pixels sit a few to 15 cm
+# nearer than the rest of the face (seen on the VLP-32's dim far targets). Each pixel (scan
+# line x RANGE_STEP_PIXEL_DEG of azimuth, with at least RANGE_STEP_MIN_PIXEL_POINTS returns
+# over the bag) is reduced to its median range. A plane in (azimuth, elevation) is fitted to
+# the pixel ranges, then a plane plus a two-level offset. A step is reported when the offset
+# is at least RANGE_STEP_MIN_M, it explains the pixels (residual RMS <= offset / 4), it at
+# least halves the plane-only RMS, and each level holds RANGE_STEP_MIN_LEVEL_PIXELS pixels.
+# A tilted or yawed face is a plane and so is never a step. The check only reports: the
+# saved points and fit are unchanged.
+RANGE_STEP_PIXEL_DEG = 0.1
+RANGE_STEP_MIN_PIXEL_POINTS = 10
+RANGE_STEP_MIN_PIXELS = 6
+RANGE_STEP_MIN_LEVEL_PIXELS = 2
+RANGE_STEP_MIN_M = 0.05
+RANGE_STEP_RMS_FRACTION = 0.25
+RANGE_STEP_MIN_RMS_GAIN = 2.0
+# A level split the plane terms could almost reproduce (e.g. one azimuth column against the
+# rest) is a tilt, not a step: the split must keep this fraction of its variance unexplained
+RANGE_STEP_MIN_SPLIT_INDEPENDENCE = 0.2
+
+
+def _two_means_split(values: np.ndarray) -> np.ndarray:
+    """True for values above the 1-D two-cluster (Otsu) threshold."""
+    s = np.sort(values)
+    k = np.arange(1, len(s))
+    csum = np.cumsum(s)
+    low_mean = csum[:-1] / k
+    high_mean = (csum[-1] - csum[:-1]) / (len(s) - k)
+    best = int(np.argmax(k * (len(s) - k) * (high_mean - low_mean) ** 2))
+    return values > (s[best] + s[best + 1]) / 2
+
+
+def detect_range_step(cloud: pv.PolyData) -> dict | None:
+    """Two-level range step on a target face (see RANGE_STEP_* above), or None.
+
+    :return: {"step_m", "near_pixels", "far_pixels", "rms_plane_m", "rms_step_m"} when found
+    """
+    pts = np.asarray(cloud.points, dtype=float)
+    if len(pts) < RANGE_STEP_MIN_PIXELS * RANGE_STEP_MIN_PIXEL_POINTS:
+        return None
+    lines = _scan_lines(cloud, pts).astype(np.int64)
+    azimuth = np.arctan2(pts[:, 1], pts[:, 0])
+    elevation = np.arctan2(pts[:, 2], np.hypot(pts[:, 0], pts[:, 1]))
+    ranges = np.linalg.norm(pts, axis=1)
+    columns = np.round(azimuth / np.radians(RANGE_STEP_PIXEL_DEG)).astype(np.int64)
+    _, pixel_of, counts = np.unique(np.column_stack([lines, columns]), axis=0,
+                                    return_inverse=True, return_counts=True)
+    pixel_of = pixel_of.ravel()
+    pixels = np.array([[np.median(azimuth[pixel_of == i]), np.median(elevation[pixel_of == i]),
+                        np.median(ranges[pixel_of == i])]
+                       for i in np.where(counts >= RANGE_STEP_MIN_PIXEL_POINTS)[0]])
+    if len(pixels) < RANGE_STEP_MIN_PIXELS:
+        return None
+
+    az, el, r = pixels.T
+    plane = np.column_stack([np.ones(len(r)), az - az.mean(), el - el.mean()])
+    rms_plane = float(np.sqrt(np.mean((r - plane @ np.linalg.lstsq(plane, r, rcond=None)[0]) ** 2)))
+
+    best = None
+    for far in (_two_means_split(r), _two_means_split(r - plane @ np.linalg.lstsq(plane, r, rcond=None)[0])):
+        for _ in range(20):  # alternate: fit plane + offset, reassign pixels to the nearer level
+            if min(far.sum(), (~far).sum()) < RANGE_STEP_MIN_LEVEL_PIXELS:
+                break
+            coef = np.linalg.lstsq(np.column_stack([plane, far]), r, rcond=None)[0]
+            base = r - plane @ coef[:3]
+            new = np.abs(base - coef[3]) < np.abs(base)
+            if np.array_equal(new, far):
+                break
+            far = new
+        n_far = int(far.sum())
+        if min(n_far, len(r) - n_far) < RANGE_STEP_MIN_LEVEL_PIXELS:
+            continue
+        split = far.astype(float)
+        unexplained = split - plane @ np.linalg.lstsq(plane, split, rcond=None)[0]
+        if np.sum(unexplained ** 2) < RANGE_STEP_MIN_SPLIT_INDEPENDENCE * np.sum((split - split.mean()) ** 2):
+            continue
+        model = np.column_stack([plane, split])
+        coef = np.linalg.lstsq(model, r, rcond=None)[0]
+        rms_step = float(np.sqrt(np.mean((r - model @ coef) ** 2)))
+        if best is None or rms_step < best["rms_step_m"]:
+            near_is_far_level = coef[3] < 0  # the "far" class came out nearer
+            best = {"step_m": abs(float(coef[3])),
+                    "near_pixels": n_far if near_is_far_level else len(r) - n_far,
+                    "far_pixels": len(r) - n_far if near_is_far_level else n_far,
+                    "rms_plane_m": rms_plane, "rms_step_m": rms_step}
+    if (best is None or best["step_m"] < RANGE_STEP_MIN_M
+            or best["rms_step_m"] > RANGE_STEP_RMS_FRACTION * best["step_m"]
+            or rms_plane < RANGE_STEP_MIN_RMS_GAIN * best["rms_step_m"]):
+        return None
+    return best
+
+
+def range_step_text(step: dict) -> str:
+    """One-line description of a detect_range_step() result (follows "range step ")."""
+    return (f"{fmt_cm(step['step_m'])} cm, {step['near_pixels']} of "
+            f"{step['near_pixels'] + step['far_pixels']} pixels nearer than the rest "
+            f"(pixel RMS {fmt_cm(step['rms_plane_m'])} cm about a plane, "
+            f"{fmt_cm(step['rms_step_m'])} cm with the step)")

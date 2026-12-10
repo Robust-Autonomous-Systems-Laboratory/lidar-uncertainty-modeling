@@ -1,0 +1,54 @@
+# Static mount offsets: where each lidar's point-cloud origin sits relative to a common
+# reference point on the tripod plate. When set, the repeatability and comparison reports
+# measure every point's range from the plate reference point instead of from the lidar's
+# own origin, so all lidars are compared from the same place.
+#
+# Keys are lidar names as they appear in bag file names (test##_<lidar_name>.bag) and in
+# results/<experiment>/<lidar_name>/. A 'default' entry applies to any lidar not listed.
+#
+# Plate frame: origin at the reference point on the plate (e.g. the tripod's centre screw,
+# or whatever point the nominal target ranges were surveyed from). Pick axes once and use
+# them for every lidar, e.g. x forward (towards the targets), y left, z up.
+#
+#   translation_m:     [x, y, z] position of the lidar's point-cloud origin in the plate
+#                      frame, in metres. This is the origin of the x, y, z columns in the
+#                      saved target CSVs, which is the frame the driver publishes. It is not
+#                      always the optical centre: the Ouster ROS driver publishes in
+#                      os_sensor, whose origin is at the base of the sensor, not the lidar
+#                      origin.
+#   rotation_rpy_deg:  [roll, pitch, yaw] of the lidar's axes relative to the plate axes,
+#                      in degrees. Applied as R = Rz(yaw) · Ry(pitch) · Rx(roll), so that
+#                      p_plate = R · p_lidar + translation_m.
+#                      Rotation alone never changes a range: it only matters for orienting
+#                      the translation. If the lidar's axes are parallel to the plate axes,
+#                      leave it at [0, 0, 0].
+#
+# The range used for each point is then |R · p_lidar + translation_m|. All zeros (or a
+# lidar left out with no 'default') means no change: ranges stay measured from the lidar's
+# own origin.
+#
+# Example: a lidar whose origin is 12.5 cm above the plate point and 3 cm behind it,
+# mounted square to the plate:
+#   vlp32_strongest:
+#     translation_m: [-0.030, 0.000, 0.125]
+#     rotation_rpy_deg: [0, 0, 0]
+
+default:
+  translation_m: [0.0, 0.0, 0.0]
+  rotation_rpy_deg: [0.0, 0.0, 0.0]
+
+iris:
+  translation_m: [0.014, 0.007, 0.03309]   # 33.09 mm up, 14 mm forward, and 7 mm left (positive for this convention)
+  rotation_rpy_deg: [0.0, 0.0, 0.0]
+
+ouster_2048x10:
+  translation_m: [0.0, 0.0, 0.015]          # 15 mm up from tripod screw
+  rotation_rpy_deg: [0.0, 0.0, 0.0]
+
+ruby:
+  translation_m: [0.0, 0.0, 0.068]          # 68 mm up from tripod screw
+  rotation_rpy_deg: [0.0, 0.0, 0.0]
+
+vlp32_strongest:
+  translation_m: [0.0, 0.0, 0.03734]        # 37.34 mm up from tripod screw
+  rotation_rpy_deg: [0.0, 0.0, 0.0]

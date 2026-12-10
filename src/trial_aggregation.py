@@ -17,6 +17,7 @@ from src.target_processing import (
     target_range_residuals, plane_conditioning, channel_field, TargetFitError,
     FIT_METHOD_PLANE, FIT_METHOD_RING_LINE, FIT_METHOD_BEAM,
 )
+from src.mount_offsets import offset_for, has_offset, plate_ranges
 
 # sr_basis recorded per trial for each fit method (plane residuals refitted from saved points
 # are "refit_plane_beam")
@@ -24,8 +25,16 @@ SR_BASIS = {FIT_METHOD_PLANE: "irls_plane_beam", FIT_METHOD_RING_LINE: "ring_lin
             FIT_METHOD_BEAM: "fixed_beam"}
 
 TRIAL_COLUMNS = ["lidar_id", "target", "trial_id", "day", "n_points", "trial_mean_m", "within_trial_sd_m",
-                 "range_spread_m", "fit_method", "sr_basis", "file_path"]
+                 "range_spread_m", "range_reference", "fit_method", "sr_basis", "file_path"]
 FAILURE_COLUMNS = ["target", "lidar_id", "trial_id", "failure_kind", "reason", "file_path"]
+
+# Two targets' saved faces in one bag (same lidar and trial) that share at least this fraction
+# of the smaller face's points are the same face saved twice (e.g. a dim target's window cut
+# from its bright neighbour's face). Both trials are excluded: which target owns the face
+# cannot be told from the saved points. Points match when equal to SHARED_POINT_DECIMALS.
+SHARED_POINTS_MAX_FRACTION = 0.1
+SHARED_POINT_DECIMALS = 5
+SHARED_POINTS_KIND = "shared_points"
 
 # Columns holding per-point acquisition time (seconds since the Unix epoch), in order of preference
 TIMESTAMP_COLUMNS = ["timestamp"]
@@ -43,13 +52,73 @@ def acquisition_day(data: pd.DataFrame) -> str:
     return UNKNOWN_DAY
 
 
+def _point_keys(path: str) -> np.ndarray:
+    """Sorted unique rows of a saved face's x, y, z rounded to SHARED_POINT_DECIMALS."""
+    xyz = pd.read_csv(path, usecols=["x", "y", "z"]).to_numpy(dtype=float)
+    return np.unique(np.round(xyz, SHARED_POINT_DECIMALS), axis=0)
+
+
+def _shared_count(a: np.ndarray, b: np.ndarray) -> int:
+    """Number of rows common to two sorted unique (n x 3) arrays."""
+    if len(a) == 0 or len(b) == 0:
+        return 0
+    view = np.dtype((np.void, a.dtype.itemsize * 3))
+    return len(np.intersect1d(np.ascontiguousarray(a).view(view), np.ascontiguousarray(b).view(view)))
+
+
+def shared_face_trials(trials: pd.DataFrame) -> list:
+    """Failure rows for trials whose saved face shares points with another target's face from
+    the same lidar and trial (see SHARED_POINTS_MAX_FRACTION). Only faces whose bounding boxes
+    overlap are compared."""
+    out = []
+    for (lidar, trial), group in trials.groupby(["lidar_id", "trial_id"], sort=False):
+        rows = list(group.itertuples())
+        keys = {}
+        for i, a in enumerate(rows):
+            for b in rows[i + 1:]:
+                if (np.any(np.array(a.bbox_max) < np.array(b.bbox_min))
+                        or np.any(np.array(b.bbox_max) < np.array(a.bbox_min))):
+                    continue
+                for r in (a, b):
+                    if r.Index not in keys:
+                        keys[r.Index] = _point_keys(r.file_path)
+                shared = _shared_count(keys[a.Index], keys[b.Index])
+                smaller = min(len(keys[a.Index]), len(keys[b.Index]))
+                if smaller and shared >= SHARED_POINTS_MAX_FRACTION * smaller:
+                    for this, other in ((a, b), (b, a)):
+                        out.append({
+                            "target": this.target, "lidar_id": lidar, "trial_id": trial,
+                            "failure_kind": SHARED_POINTS_KIND,
+                            "reason": (f"saved face shares {shared} of its {len(keys[this.Index])} points with "
+                                       f"{other.target} in the same bag: one face was saved for both targets"),
+                            "file_path": this.file_path})
+    return out
+
+
 class TrialAggregator:
     """Scan a results/<experiment>/ directory and build the trial table."""
 
-    def __init__(self, root_dir, range_column="calculated_range", residual_column="range_residual"):
+    def __init__(self, root_dir, range_column="calculated_range", residual_column="range_residual",
+                 mount_offsets=None):
+        """
+        :param mount_offsets: {lidar: offset} from mount_offsets.load_mount_offsets. Lidars with a
+            non-zero translation have their ranges measured from the plate reference point
+            (recomputed from the saved x, y, z); others keep range_column.
+        """
         self.root_dir = str(root_dir)
         self.range_column = range_column
         self.residual_column = residual_column
+        self.mount_offsets = mount_offsets or {}
+
+    def _ranges_for(self, data: pd.DataFrame, lidar_id: str) -> tuple[pd.Series, str]:
+        """(per-point ranges, "plate" or "lidar") for one trial's points."""
+        entry = offset_for(self.mount_offsets, lidar_id)
+        if has_offset(entry):
+            if not {"x", "y", "z"} <= set(data.columns):
+                raise ValueError(f"{lidar_id}: mount offset given but the saved points have no x, y, z columns")
+            return pd.Series(plate_ranges(data[["x", "y", "z"]].to_numpy(dtype=float), entry),
+                             index=data.index), "plate"
+        return data[self.range_column].astype(float), "lidar"
 
     def _residuals_for(self, data: pd.DataFrame) -> tuple[np.ndarray, str, str]:
         """(range residuals, fit method, sr_basis) for one saved trial.
@@ -145,7 +214,10 @@ class TrialAggregator:
             if n < 2:
                 continue
 
-            ranges = data[self.range_column].astype(float)
+            # Residuals are along-beam offsets from the fitted target. A lever arm of a few cm
+            # does not change the scatter, so only the range itself is re-referenced.
+            ranges, range_reference = self._ranges_for(data, lidar_id)
+            xyz = data[["x", "y", "z"]].to_numpy(dtype=float) if {"x", "y", "z"} <= set(data.columns) else None
             records.append({
                 "lidar_id": lidar_id,
                 "target": target,
@@ -155,13 +227,16 @@ class TrialAggregator:
                 "trial_mean_m": float(ranges.mean()),                 # x̄_i (unweighted)
                 "within_trial_sd_m": float(np.std(residuals, ddof=1)),  # s_i
                 "range_spread_m": float(ranges.std(ddof=1)),
+                "range_reference": range_reference,
                 "fit_method": fit_method,
                 "sr_basis": sr_basis,
                 "file_path": norm_path,
                 "mtime": os.path.getmtime(filepath),
+                "bbox_min": tuple(xyz.min(axis=0)) if xyz is not None else None,
+                "bbox_max": tuple(xyz.max(axis=0)) if xyz is not None else None,
             })
 
-        trials = pd.DataFrame(records, columns=TRIAL_COLUMNS + ["mtime"])
+        trials = pd.DataFrame(records, columns=TRIAL_COLUMNS + ["mtime", "bbox_min", "bbox_max"])
         fails = pd.DataFrame(failures + self._load_failure_records(), columns=FAILURE_COLUMNS + ["mtime"])
 
         key = ["target", "lidar_id", "trial_id"]
@@ -177,7 +252,17 @@ class TrialAggregator:
 
         trials = trials.drop(columns="mtime").reset_index(drop=True)
         trials["trial_id"] = trials["trial_id"].astype(str)
-        fails = fails.drop(columns="mtime").reindex(columns=FAILURE_COLUMNS).reset_index(drop=True)
+
+        # Same face saved for two targets: exclude both (after the newer-file rule above, so
+        # superseded files cannot trigger it)
+        with_bbox = trials[trials["bbox_min"].notna()]
+        shared = pd.DataFrame(shared_face_trials(with_bbox), columns=FAILURE_COLUMNS)
+        if not shared.empty:
+            drop = pd.MultiIndex.from_frame(shared[key])
+            trials = trials[~pd.MultiIndex.from_frame(trials[key]).isin(drop)].reset_index(drop=True)
+            fails = pd.concat([fails, shared], ignore_index=True)
+        trials = trials.drop(columns=["bbox_min", "bbox_max"])
+        fails = fails.drop(columns="mtime", errors="ignore").reindex(columns=FAILURE_COLUMNS).reset_index(drop=True)
         if not fails.empty:
             print(f"{len(fails)} trial(s) with no usable fit in {self.root_dir}")
         return trials, fails

@@ -2,9 +2,9 @@
   "lidar_id": "ouster_2048x10",
   "target": "target12",
   "trial": 24,
-  "failure_kind": "fit_failed",
-  "reason": "no coherent target surface: depth scatter sigma 8.595 cm fills the +/-25.00 cm search band; no reflectivity split from target11 (reflectivity not bimodal: neighbour not in the crop)",
-  "trial_pose": "pose: yaw +1.76\u00b0, pitch -0.45\u00b0 (offsets -0.00 m lateral, -0.14 m vertical) from 8 target(s)",
+  "failure_kind": "no_target_points",
+  "reason": "no target face: the only face found is assigned to target11, closer to its predicted position",
+  "trial_pose": "pose: yaw +1.76\u00b0, pitch -0.45\u00b0 (offsets +0.00 m lateral, -0.14 m vertical) from 8 target(s)",
   "bag": "/media/quin/onion/NIST/12_target_test/oct_14_2026/test24_ouster_2048x10.bag",
-  "recorded": "2026-12-09T01:19:15"
+  "recorded": "2026-12-10T01:05:10"
 }

@@ -4,7 +4,7 @@
   "trial": 1,
   "failure_kind": "fit_failed",
   "reason": "no coherent target surface: depth scatter sigma 10.53 cm fills the +/-25.00 cm search band",
-  "trial_pose": "pose: yaw +0.18\u00b0, pitch +1.14\u00b0 (offsets -0.02 m lateral, -0.17 m vertical) from 8 target(s)",
+  "trial_pose": "pose: yaw +0.18\u00b0, pitch +1.15\u00b0 (offsets -0.02 m lateral, -0.18 m vertical) from 8 target(s)",
   "bag": "/media/quin/onion/NIST/12_target_test/sept_24_2026/test1_ouster_2048x10.bag",
-  "recorded": "2026-12-09T00:59:28"
+  "recorded": "2026-12-10T00:39:15"
 }

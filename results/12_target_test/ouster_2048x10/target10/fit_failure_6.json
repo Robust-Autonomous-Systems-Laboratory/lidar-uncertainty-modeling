@@ -4,7 +4,7 @@
   "trial": 6,
   "failure_kind": "no_target_points",
   "reason": "no target face: no scan-line run up to 0.97 m wide at a common range within \u00b11.3 m lateral, \u00b11.0 m vertical, \u00b10.60 m range of the pose-corrected position",
-  "trial_pose": "pose: yaw -0.08\u00b0, pitch -1.09\u00b0 (offsets -0.04 m lateral, -0.03 m vertical) from 8 target(s)",
+  "trial_pose": "pose: yaw -0.08\u00b0, pitch -1.08\u00b0 (offsets -0.04 m lateral, -0.03 m vertical) from 8 target(s)",
   "bag": "/media/quin/onion/NIST/12_target_test/sept_27_2026/test6_ouster_2048x10.bag",
-  "recorded": "2026-12-09T01:02:27"
+  "recorded": "2026-12-10T00:42:15"
 }

@@ -18,7 +18,8 @@ from src.report_common import (
     fmt_p, fmt_num, fmt_cm_signed, report_styles, table_style, SERIES_COLORS, STATUS_TINTS, NAVY, TEAL, RUST,
 )
 from src.report_charts import strip_chart, forest_chart, day_slots
-from src.repeatability_processor import failures_table, missing_type_b, type_b_rows
+from src.repeatability_processor import failures_table, missing_type_b, type_b_rows, mount_offset_section
+from src.mount_offsets import load_mount_offsets
 
 BASE_COLOR, NEW_COLOR = SERIES_COLORS[0], SERIES_COLORS[1]
 
@@ -45,7 +46,13 @@ class ExperimentComparisonAnalyzer:
     """Compare a changed-condition experiment against a baseline experiment, lidar by lidar and
     target by target. Lidars and targets are matched by name."""
 
-    def __init__(self, baseline_dir, changed_dir, experiment_file=None, type_b_file=None, chart_lidars=None):
+    def __init__(self, baseline_dir, changed_dir, experiment_file=None, type_b_file=None, chart_lidars=None,
+                 mount_offsets_file=None):
+        """
+        :param mount_offsets_file: YAML of per-lidar static offsets to the tripod plate reference point
+            (see cfg/lidar_mount_offsets.yaml), applied to both conditions. None measures ranges from
+            each lidar's origin.
+        """
         self.baseline_dir = str(baseline_dir)
         self.changed_dir = str(changed_dir)
         self.baseline_name = os.path.basename(os.path.normpath(self.baseline_dir))
@@ -55,14 +62,19 @@ class ExperimentComparisonAnalyzer:
         self.type_b_file = type_b_file
         self.type_b = load_type_b(type_b_file)
         self.chart_lidars = list(chart_lidars) if chart_lidars else None
+        self.mount_offsets_file = mount_offsets_file
+        self.mount_offsets = {}  # loaded in run(), so a malformed file is reported as an analysis error
 
     def output_path(self, suffix) -> str:
         return os.path.join(self.changed_dir, f"comparison_vs_{self.baseline_name}_{suffix}")
 
     def run(self, progress=None) -> str:
         """Scan both conditions, run the tests, write CSVs and the PDF. Returns the PDF path."""
-        self.base_trials, self.base_failures = TrialAggregator(self.baseline_dir).scan(progress)
-        self.new_trials, self.new_failures = TrialAggregator(self.changed_dir).scan(progress)
+        self.mount_offsets = load_mount_offsets(self.mount_offsets_file)
+        self.base_trials, self.base_failures = TrialAggregator(
+            self.baseline_dir, mount_offsets=self.mount_offsets).scan(progress)
+        self.new_trials, self.new_failures = TrialAggregator(
+            self.changed_dir, mount_offsets=self.mount_offsets).scan(progress)
         if self.base_trials.empty:
             raise ValueError(f"No saved target points found under {self.baseline_dir}")
         if self.new_trials.empty:
@@ -323,6 +335,7 @@ class ExperimentComparisonAnalyzer:
                    + type_b_rows(self._lidars(), self.type_b), colWidths=[120, 90, 90, 100, 104], repeatRows=1)
         tb.setStyle(TableStyle(table_style(NAVY)))
         story.append(tb)
+        story.extend(mount_offset_section(self._lidars(), self.mount_offsets, self.mount_offsets_file, s))
         story.append(Paragraph("Fit Failures", s["section"]))
         story.extend(failures_table(self.base_failures, s, label="<b>Baseline.</b> "))
         story.append(Spacer(1, 6))

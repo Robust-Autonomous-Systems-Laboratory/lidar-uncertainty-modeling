@@ -1,0 +1,10 @@
+{
+  "lidar_id": "ouster_2048x10",
+  "target": "target12",
+  "trial": 5,
+  "failure_kind": "no_target_points",
+  "reason": "no target face: the only face found is assigned to target11, closer to its predicted position",
+  "trial_pose": "pose: yaw -0.16\u00b0, pitch -0.53\u00b0 (offsets -0.05 m lateral, -0.04 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_27_2026/test5_ouster_2048x10.bag",
+  "recorded": "2026-12-10T00:41:14"
+}

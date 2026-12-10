@@ -1,0 +1,10 @@
+{
+  "lidar_id": "ouster_2048x10",
+  "target": "target8",
+  "trial": 22,
+  "failure_kind": "fit_failed",
+  "reason": "no coherent target surface: depth scatter sigma 10.10 cm fills the +/-25.00 cm search band",
+  "trial_pose": "pose: yaw -0.04\u00b0, pitch -0.44\u00b0 (offsets -0.01 m lateral, -0.15 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/oct_14_2026/test22_ouster_2048x10.bag",
+  "recorded": "2026-12-09T01:17:07"
+}

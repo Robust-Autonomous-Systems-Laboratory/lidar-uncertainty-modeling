@@ -1,0 +1,10 @@
+{
+  "lidar_id": "vlp32_strongest",
+  "target": "target12",
+  "trial": 7,
+  "failure_kind": "fit_failed",
+  "reason": "no coherent target surface: depth scatter sigma 10.16 cm fills the +/-25.00 cm search band; reflectivity split from target11: kept 930/994 dimmest pts by intensity",
+  "trial_pose": "pose: yaw +0.06\u00b0, pitch -0.29\u00b0 (offsets -0.12 m lateral, -0.18 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_27_2026/test7_vlp32_strongest.bag",
+  "recorded": "2026-12-09T01:52:41"
+}

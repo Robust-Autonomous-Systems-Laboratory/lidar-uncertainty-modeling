@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .target_processing import (fit_plane_irls, TargetFitError, FIT_METHOD_LABELS,
                                 adjacent_target_reflectivities, separate_by_reflectivity,
-                                reflectivity_field)
+                                reflectivity_field, detect_range_step, range_step_text)
 from .target_locator import BagTargetLocator
 from .rosbag_loader import ROSPointCloudLoader
 from .export_results import save_data
@@ -30,6 +30,8 @@ CONTEXT_COLOR = "lightgrey"
 CONTEXT_OPACITY = 0.6
 # Camera distance (m) in front of the face, on the sensor's side, looking at it along the beam
 VIEW_DISTANCE = 6.0
+# Colour of the range step warning (see target_processing.detect_range_step)
+RANGE_STEP_COLOR = "#c0392b"
 
 # Long steps (reading a bag, locating and fitting targets, saving, statistics) run in a worker
 # thread while the window keeps handling events every this many milliseconds, so the desktop
@@ -48,6 +50,8 @@ RESULTS_START_DIR = Path.cwd() / "results"
 
 # Per-lidar Type B inputs (manufacturer accuracy, range resolution) for the GUM budget
 TYPE_B_FILE = PROJECT_DIR / "cfg" / "lidar_type_b_uncertainty.yaml"
+# Per-lidar static offsets from each lidar's origin to the common tripod plate reference point
+MOUNT_OFFSETS_FILE = PROJECT_DIR / "cfg" / "lidar_mount_offsets.yaml"
 BAG_START_DIR = Path.home() / "data" / "12_target_test"
 
 
@@ -71,6 +75,10 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self.context_cloud = None  # points in the 3 m cube about the current target face
         self.fit_method = self.fit_detail = ""                   # how the current target was fitted
         self.extract_message = self.extract_failure_kind = ""    # why extraction failed, if it did
+        self.range_step = None    # detect_range_step() result for the current face, if it has a step
+        # (bag_index, target index) where auto-process last stopped on a range step: resuming
+        # there does not stop again on the same target
+        self._range_step_stop_at = None
         self._cloud_cache = None  # (bag path, topic, merged cloud) for the current bag
         self._locator = None      # BagTargetLocator for the cached bag (target faces and trial pose)
         self.location = None      # TargetLocation of the current target
@@ -132,6 +140,14 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self.chk_auto_preview = QtWidgets.QCheckBox("Show targets during auto-process")
         self.chk_auto_preview.setChecked(True)
         control_layout.addWidget(self.chk_auto_preview)
+
+        # Pause auto-process on a face with a two-level range step, for review (can be toggled mid-run)
+        self.chk_stop_on_step = QtWidgets.QCheckBox("Stop auto-process on a range step")
+        self.chk_stop_on_step.setToolTip(
+            "Stop at a target whose face points sit at two range levels (part of the face a few cm\n"
+            "or more nearer than the rest). The target is still saved; resuming continues from it.")
+        self.chk_stop_on_step.setChecked(False)
+        control_layout.addWidget(self.chk_stop_on_step)
 
         # Statistics: baseline repeatability of repeated trials, and changed-condition comparison
         control_layout.addSpacing(8)
@@ -356,6 +372,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
 
         self.bag_index = 0
         self.current_target_index = 0
+        self._range_step_stop_at = None
         self._cloud_cache = self._locator = None  # target faces depend on the experiment loaded
         return bool(self.bag_queue)
 
@@ -446,6 +463,8 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             button.setEnabled(False)
 
         log_rows = []
+        step_rows = []      # targets with a range step, for the end-of-run notice
+        stopped_on_step = None
         try:
             while self.bag_index < len(self.bag_queue) and not self.auto_stop_requested:
                 bag = self.bag_queue[self.bag_index]
@@ -456,6 +475,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                     self.plotter.render()
                 QtWidgets.QApplication.processEvents()
                 saved = self._run_busy(self._save_current_target)  # records the failure when not ok
+                step = self.range_step if saved else None
                 log_rows.append({
                     "lidar_name": bag.lidar_name,
                     "trial": bag.trial,
@@ -464,9 +484,23 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                     "points": self.processed_cloud.n_points if saved else 0,
                     "fit_method": self.fit_method if saved else "",
                     "detail": self.fit_detail if saved else message,
+                    "range_step_cm": round(step["step_m"] * 100, 2) if step else "",
+                    "range_step_detail": range_step_text(step) if step else "",
                     **self._location_log_fields(),
                     "bag": str(bag.path),
                 })
+                if step:
+                    where = f"{bag.lidar_name} trial {bag.trial} {self.target}"
+                    step_rows.append(f"{where}: {range_step_text(step)}")
+                    print(f"Range step on {where}: {range_step_text(step)}")
+                    position = (self.bag_index, self.current_target_index)
+                    if self.chk_stop_on_step.isChecked() and position != self._range_step_stop_at:
+                        # Stay on this target so it is shown for review; it is already saved
+                        self._range_step_stop_at = position
+                        stopped_on_step = where
+                        break
+                    if not self.chk_auto_preview.isChecked():
+                        self.status_label.setText(self.status_label.text() + self._range_step_html(step))
                 self._advance()
         finally:
             self.auto_running = False
@@ -475,9 +509,11 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                 button.setEnabled(True)
             self.btn_auto_process.setEnabled(True)
 
-        stopped = self.auto_stop_requested and self.bag_index < len(self.bag_queue)
+        stopped = bool(stopped_on_step) or (self.auto_stop_requested and self.bag_index < len(self.bag_queue))
         n_saved = sum(r["status"] == "saved" for r in log_rows)
         summary = f"Auto-process {'stopped' if stopped else 'finished'}: {n_saved} saved, {len(log_rows) - n_saved} skipped"
+        if step_rows:
+            summary += f", {len(step_rows)} with a range step"
 
         if log_rows:
             log_dir = Path.cwd() / "results" / Path(self.experiment_file).stem
@@ -492,8 +528,30 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             return
         # Show where processing paused (or the finished screen) for manual review
         self.plot_current_target()
-        if stopped:
+        if stopped_on_step:
+            self.status_label.setText(self.status_label.text()
+                                      + "<br><i>Auto-process stopped here on a range step (target saved; "
+                                      "Next Target or Auto-Process continues)</i>")
+        elif stopped:
             self.status_label.setText(self.status_label.text() + "<br><i>Auto-process stopped here</i>")
+        if step_rows:
+            self._notify_range_steps(step_rows, stopped_on_step)
+
+    def _range_step_html(self, step: dict) -> str:
+        return f'<br><b><font color="{RANGE_STEP_COLOR}">Range step {range_step_text(step)}</font></b>'
+
+    def _notify_range_steps(self, step_rows: list, stopped_on: str | None):
+        """Message box listing the auto-processed targets whose faces have a range step."""
+        shown = step_rows[-20:]
+        more = f"\n...and {len(step_rows) - len(shown)} earlier (see the auto-process log)" \
+            if len(step_rows) > len(shown) else ""
+        head = (f"Auto-process stopped on a range step at {stopped_on}.\n\n" if stopped_on else
+                f"{len(step_rows)} saved target face(s) have a range step:\n\n")
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "Range step detected",
+                                    head + "\n".join(shown) + more, parent=self)
+        box.setInformativeText("Part of each face sits at a different range from the rest. The points were "
+                               "saved unchanged; the range_step columns of the auto-process log list them.")
+        box.exec_()
 
     def _location_log_fields(self) -> dict:
         """Where the current target's face was found and the trial pose, for the auto-process log."""
@@ -541,7 +599,8 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
 
         results_dir = Path.cwd() / "results" / Path(self.experiment_file).stem
         analyzer = LiDARRepeatabilityAnalyzer(root_dir=str(results_dir), experiment_file=self.experiment_file,
-                                              chart_lidars=REPORT_CHART_LIDARS, type_b_file=str(TYPE_B_FILE))
+                                              chart_lidars=REPORT_CHART_LIDARS, type_b_file=str(TYPE_B_FILE),
+                                              mount_offsets_file=str(MOUNT_OFFSETS_FILE))
         self._run_analysis(f"Evaluating repeatability of {results_dir.name}", analyzer.run)
 
     def compare_to_baseline(self):
@@ -576,7 +635,8 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
                     break
 
         analyzer = ExperimentComparisonAnalyzer(baseline_dir, changed_dir, experiment_file=experiment_file,
-                                                type_b_file=str(TYPE_B_FILE), chart_lidars=REPORT_CHART_LIDARS)
+                                                type_b_file=str(TYPE_B_FILE), chart_lidars=REPORT_CHART_LIDARS,
+                                                mount_offsets_file=str(MOUNT_OFFSETS_FILE))
         self._run_analysis(f"Comparing {Path(changed_dir).name} to {Path(baseline_dir).name}", analyzer.run)
 
     def _load_bag_cloud(self, bag, topic):
@@ -649,6 +709,10 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
             f"{self.location.summary()}\n{pose}",
             position="upper_left", font_size=9,
         )
+        if self.range_step:
+            self.plotter.add_text(f"RANGE STEP {range_step_text(self.range_step)}",
+                                  position="lower_left", font_size=10, color=RANGE_STEP_COLOR)
+            self.status_label.setText(self.status_label.text() + self._range_step_html(self.range_step))
         self._view_along_beam()
 
     def _view_along_beam(self):
@@ -671,6 +735,7 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         self.processed_cloud = self.context_cloud = self.location = None
         self.fit_method = self.fit_detail = ""
         self.extract_message = self.extract_failure_kind = ""
+        self.range_step = None
         bag = self.bag_queue[self.bag_index]
         topic = self.lidar_topics[bag.lidar_name]
         lidar_bags = self.bag_groups[bag.lidar_name]
@@ -749,4 +814,5 @@ class LidarUncertaintyGUI(QtWidgets.QMainWindow):
         if self.fit_method != "plane":
             print(f"{self.target}: {FIT_METHOD_LABELS.get(self.fit_method, self.fit_method)} fallback "
                   f"({self.fit_detail})")
+        self.range_step = detect_range_step(self.processed_cloud)
         return True, ""

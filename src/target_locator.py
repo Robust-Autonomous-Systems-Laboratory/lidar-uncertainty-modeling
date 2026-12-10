@@ -85,6 +85,13 @@ RUN_SORT_QUANTUM = 0.005     # m
 # whose firing azimuth drifts between frames (VLP-32C) fill the gaps and are left as measured.
 COLUMN_GAP_MIN = 0.02        # m
 COLUMN_MAX_SPREAD = 0.25
+# On a columnar run, end columns holding fewer than this fraction of the run's median points
+# per column are trimmed: a few stray or weak returns are not a face. Without this, a dim
+# neighbour that returns a handful of points beside a bright face (a 10% target at 100 m next
+# to an 80% one) widens the bright face's run into a "merged pair", and the dim target's
+# window is then cut from the bright face. Edge columns partly on a face keep a third or more
+# of the points of a full column.
+SPARSE_COLUMN_FRACTION = 0.1
 # Robust range sigma (1.4826 MAD) above which a run is not one surface (vegetation, a run
 # straddling a face and something behind it). Loose enough for a noisy sensor at 100 m.
 RUN_MAX_DEPTH_SIGMA = 0.15   # m
@@ -229,6 +236,24 @@ def _column_pitch(u_sorted: np.ndarray) -> float:
     bounds = np.concatenate([[0], cut + 1, [len(u_sorted)]])
     spreads = [u_sorted[b - 1] - u_sorted[a] for a, b in zip(bounds[:-1], bounds[1:])]
     return pitch if np.median(spreads) < COLUMN_MAX_SPREAD * pitch else 0.0
+
+
+def _trim_sparse_end_columns(idx: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """idx (points of one columnar run) without end columns holding under
+    SPARSE_COLUMN_FRACTION of the run's median points per column."""
+    order = np.argsort(u[idx], kind="stable")
+    us = u[idx][order]
+    bounds = np.concatenate([[0], np.where(np.diff(us) > COLUMN_GAP_MIN)[0] + 1, [len(us)]])
+    counts = np.diff(bounds)
+    if len(counts) < 2:
+        return idx
+    floor = SPARSE_COLUMN_FRACTION * np.median(counts)
+    first, last = 0, len(counts) - 1
+    while first < last and counts[first] < floor:
+        first += 1
+    while last > first and counts[last] < floor:
+        last -= 1
+    return idx[order[bounds[first]:bounds[last + 1]]]
 
 
 def _same_face(a: "TargetLocation", b: "TargetLocation") -> bool:
@@ -507,14 +532,18 @@ class BagTargetLocator:
         w = cfg["size"][0]
         # Adjacent targets merged on one run: keep the target-wide window of the run nearest
         # the predicted centre (u = 0; the pose-corrected position is far more precise than
-        # the pair's width); the reflectivity split then removes any neighbour left in the crop
+        # the pair's width). If that window and the neighbour's (placed the same way) overlap,
+        # the run does not hold both faces whole: it is kept as one face, so the assignment
+        # gives it to one target only. The reflectivity split then removes any neighbour left
+        # in the crop.
         u_lo, u_hi = cd.u_min, cd.u_max
         face_idx = cd.idx
         if neighbours and u_hi - u_lo > 1.5 * w:
-            centre_u = float(np.clip(0.0, u_lo + w / 2.0, u_hi - w / 2.0))
-            u_lo, u_hi = centre_u - w / 2.0, centre_u + w / 2.0
-            on_end = np.isin(sel_idx, cd.idx) & (u >= u_lo) & (u <= u_hi)
-            face_idx = sel_idx[on_end] if on_end.any() else cd.idx
+            window = self._pair_window(name, neighbours, u_lo, u_hi)
+            if window is not None:
+                u_lo, u_hi = window
+                on_end = np.isin(sel_idx, cd.idx) & (u >= u_lo) & (u <= u_hi)
+                face_idx = sel_idx[on_end] if on_end.any() else cd.idx
 
         crop = ((u >= u_lo - CROP_MARGIN) & (u <= u_hi + CROP_MARGIN)
                 & (v >= cd.v_min - CROP_MARGIN) & (v <= cd.v_max + CROP_MARGIN)
@@ -528,6 +557,36 @@ class BagTargetLocator:
             n_rows=cd.n_rows, offset_m=centre - _listed_centre(cfg),
             confident=cd.width >= CONFIDENT_WIDTH_FRACTION * w_exp, cost=cd.cost, size_w=w,
             face_mid=(face_pts.min(axis=0) + face_pts.max(axis=0)) / 2.0)
+
+    def _pair_window(self, name, neighbours, u_lo, u_hi) -> tuple[float, float] | None:
+        """(lo, hi) lateral window of target `name` on a run [u_lo, u_hi] holding it and an
+        adjacent target side by side: target-wide, centred as near its predicted centre (u = 0)
+        as the run allows. None when the nearest neighbour's window, placed the same way about
+        its own predicted position, overlaps it by over SAME_FACE_FRACTION of the smaller width:
+        the run is too narrow to hold both faces (e.g. a bright face plus a few returns from a
+        dim neighbour)."""
+        cfg = self.targets[name]
+        w = cfg["size"][0]
+        c = _listed_centre(cfg)
+        r0 = float(np.linalg.norm(c))
+        az0 = np.arctan2(c[1], c[0])
+
+        def window(centre, width):
+            centre = float(np.clip(centre, u_lo + width / 2.0, u_hi - width / 2.0))
+            return centre - width / 2.0, centre + width / 2.0
+
+        # Neighbour's predicted lateral position relative to this target (the pose moves both alike)
+        lateral = {}
+        for other in neighbours:
+            o = _listed_centre(self.targets[other])
+            lateral[other] = r0 * _wrap(np.arctan2(o[1], o[0]) - az0)
+        nearest = min(lateral, key=lambda k: abs(lateral[k]))
+        w_n = self.targets[nearest]["size"][0]
+        mine, theirs = window(0.0, w), window(lateral[nearest], w_n)
+        overlap = min(mine[1], theirs[1]) - max(mine[0], theirs[0])
+        if overlap > SAME_FACE_FRACTION * min(w, w_n):
+            return None
+        return mine
 
     @staticmethod
     def _strip_segments(segs: list, run_gap: float, strip_gap: float, max_w: float) -> np.ndarray:
@@ -601,8 +660,12 @@ class BagTargetLocator:
                     continue
                 idx = order[a:b]
                 us = np.sort(u[idx])
+                pitch = _column_pitch(us)
+                if pitch > 0:
+                    idx = _trim_sparse_end_columns(idx, u)
+                    us = np.sort(u[idx])
                 segs.append((lines_o[a], float(us[0]), float(us[-1]),
-                             float(np.median(rng[idx])), idx, 0.5 * min(_column_pitch(us), gap)))
+                             float(np.median(rng[idx])), idx, 0.5 * min(pitch, gap)))
         strip = self._strip_segments(segs, gap, max(STRIP_GAP_MIN, STRIP_GAP_FACTOR * gap), max_w)
         runs = []
         for k, (_, lo, hi, med_r, idx, half) in enumerate(segs):

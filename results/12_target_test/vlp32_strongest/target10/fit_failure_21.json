@@ -6,5 +6,5 @@
   "reason": "no coherent target surface: depth scatter sigma 8.431 cm fills the +/-25.00 cm search band",
   "trial_pose": "pose: yaw +0.79\u00b0, pitch -0.44\u00b0 (offsets -0.02 m lateral, -0.14 m vertical) from 8 target(s)",
   "bag": "/media/quin/onion/NIST/12_target_test/oct_14_2026/test21_vlp32_strongest.bag",
-  "recorded": "2026-12-09T01:57:37"
+  "recorded": "2026-12-10T02:05:31"
 }

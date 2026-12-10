@@ -11,6 +11,7 @@ from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, Tab
 
 from src.target_processing import FIT_METHOD_PLANE, fmt_cm
 from src.trial_aggregation import TrialAggregator
+from src.mount_offsets import load_mount_offsets, offset_for, has_offset
 from src.uncertainty_stats import (load_type_b, type_b_for, summarize, ALPHA, LOW_N_FRACTION,
                                    REPEATABILITY_FACTOR, COVERAGE_FACTOR)
 from src.report_common import (
@@ -56,14 +57,47 @@ def missing_type_b(lidars: list, type_b: dict) -> list:
     return [l for l in lidars if not type_b_for(type_b, l)["type_b_complete"]]
 
 
+def mount_offset_section(lidars: list, offsets: dict, offsets_file, s: dict) -> list:
+    """Flowables for the Mount Offsets section: one row per lidar."""
+    source = os.path.basename(offsets_file) if offsets_file else "none"
+    out = [Paragraph("Mount Offsets", s["section"]),
+           Paragraph(f"Per-lidar offsets from <i>{source}</i>. Where a translation is given, every point's range "
+                     "is measured from the reference point on the tripod plate, |R·p + t|, instead of from the "
+                     "lidar's own origin. This moves the trial means and the mean range. s<sub>i</sub> is unchanged, and "
+                     "s<sub>r</sub>, s<sub>day</sub> and s<sub>I</sub> change only slightly, through the "
+                     "per-trial pose changing how the lever arm projects onto each beam.", s["body"]),
+           Spacer(1, 3)]
+    rows = [["LiDAR", "Translation x, y, z (cm)", "Rotation r, p, y (°)", "|t| (cm)", "Ranges from"]]
+    unset = []
+    for lidar in lidars:
+        entry = offset_for(offsets, lidar)
+        t, rpy = entry["translation_m"], entry["rotation_rpy_deg"]
+        active = has_offset(entry)
+        if not active:
+            unset.append(lidar)
+        rows.append([lidar, ", ".join(fmt_cm(v) for v in t), ", ".join(f"{v:g}" for v in rpy),
+                     fmt_cm(float((t ** 2).sum() ** 0.5)), "Plate point" if active else "LiDAR origin"])
+    table = Table(rows, colWidths=[120, 130, 110, 60, 84], repeatRows=1)
+    table.setStyle(TableStyle(table_style(NAVY)))
+    out.append(table)
+    if unset:
+        out += [Spacer(1, 2), Paragraph(
+            f"No mount offset for: {', '.join(unset)}. Their ranges are measured from the lidar's own origin, so "
+            "their mean ranges are not on the same reference as lidars with an offset.", s["note"])]
+    return out
+
+
 class LiDARRepeatabilityAnalyzer:
     """Evaluate repeatability of repeated, nominally identical trials of one experiment."""
 
-    def __init__(self, root_dir="results", experiment_file=None, chart_lidars=None, type_b_file=None):
+    def __init__(self, root_dir="results", experiment_file=None, chart_lidars=None, type_b_file=None,
+                 mount_offsets_file=None):
         """
         :param chart_lidars: lidar names to plot in the per-target charts, in legend order.
             None plots every lidar. Tables always include every lidar.
         :param type_b_file: YAML of per-lidar Type B inputs (see cfg/lidar_type_b_uncertainty.yaml)
+        :param mount_offsets_file: YAML of per-lidar static offsets to the tripod plate reference
+            point (see cfg/lidar_mount_offsets.yaml). None measures ranges from each lidar's origin.
         """
         self.root_dir = str(root_dir)
         self.experiment_file = experiment_file
@@ -71,6 +105,8 @@ class LiDARRepeatabilityAnalyzer:
         self.chart_lidars = list(chart_lidars) if chart_lidars else None
         self.type_b_file = type_b_file
         self.type_b = load_type_b(type_b_file)
+        self.mount_offsets_file = mount_offsets_file
+        self.mount_offsets = {}  # loaded in run(), so a malformed file is reported as an analysis error
         self.trials = pd.DataFrame()
         self.failures = pd.DataFrame()
         self.summary = pd.DataFrame()
@@ -80,7 +116,8 @@ class LiDARRepeatabilityAnalyzer:
 
     def run(self, progress=None) -> str:
         """Scan, compute, write CSVs and the PDF. Returns the PDF path."""
-        self.trials, self.failures = TrialAggregator(self.root_dir).scan(progress)
+        self.mount_offsets = load_mount_offsets(self.mount_offsets_file)
+        self.trials, self.failures = TrialAggregator(self.root_dir, mount_offsets=self.mount_offsets).scan(progress)
         if self.trials.empty:
             raise ValueError(f"No saved target points found under {self.root_dir}")
         self.summary = summarize(self.trials, self.type_b, self.target_metadata)
@@ -158,7 +195,8 @@ class LiDARRepeatabilityAnalyzer:
         story.append(Paragraph("Method", s["section"]))
         for text in [
             "<b>1. Trial aggregation.</b> Each trial (one bag, one lidar, one target) is reduced to its "
-            "unweighted trial mean range x<sub>i</sub> (mean of the points' calculated ranges) and its within-trial "
+            "unweighted trial mean range x<sub>i</sub> (mean of the points' ranges, measured from the tripod "
+            "plate reference point where a mount offset is given; see Mount Offsets) and its within-trial "
             "standard deviation s<sub>i</sub>. All between-trial statistics use one value per trial, so trials "
             "with more points do not carry more weight (no pseudoreplication). An inverse-variance weighted "
             f"mean (weights n<sub>i</sub>/s<sub>i</sub>²) is given in the CSV, and trials with n<sub>i</sub> below "
@@ -196,6 +234,8 @@ class LiDARRepeatabilityAnalyzer:
             story.append(Paragraph(
                 f"Type B inputs incomplete for: {', '.join(missing)}. Missing terms are taken as zero, so "
                 "U<sub>95</sub> for these lidars is a Type A lower bound. Add them to the Type B YAML.", s["note"]))
+
+        story.extend(mount_offset_section(all_lidars, self.mount_offsets, self.mount_offsets_file, s))
 
         # Overview
         overview = overview_chart(summary, chart_lidars, styles)
@@ -336,9 +376,11 @@ def failures_table(failures: pd.DataFrame, s: dict, label: str = "") -> list:
     out = [Paragraph(
         f"{label}Trials excluded from all statistics. <b>No fit</b>: target points were found but no model "
         "could be fitted. <b>No target points</b>: too few or no points in the target's search volume (e.g. "
-        "outside this lidar's field of view). Trials with the same reason are grouped.", s["body"]),
+        "outside this lidar's field of view). <b>Shared face</b>: two targets' saved faces from one bag share "
+        "points, so the same face was saved for both and neither trial is used. Trials with the same reason "
+        "are grouped.", s["body"]),
         Spacer(1, 3)]
-    kind_labels = {"fit_failed": "No fit", "no_target_points": "No target points"}
+    kind_labels = {"fit_failed": "No fit", "no_target_points": "No target points", "shared_points": "Shared face"}
     rows = [["Target", "LiDAR", "Trials", "Failure", "Reason"]]
     grouped = failures.fillna("").groupby(["target", "lidar_id", "failure_kind", "reason"], sort=False)["trial_id"]
     for (target, lidar, kind, reason), trials in sorted(grouped, key=lambda g: (natural_key(g[0][0]),
