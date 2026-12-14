@@ -28,7 +28,8 @@ import numpy as np
 import pyvista as pv
 from scipy.ndimage import median_filter
 
-from .target_processing import adjacent_targets, channel_field, elevation_scan_lines
+from .target_processing import (adjacent_targets, channel_field, elevation_scan_lines, reflectivity_field,
+                                SPLIT_MIN_CONTRAST)
 
 # --- Search windows ----------------------------------------------------------------------
 # Pose pass: wide enough for the largest pose change seen between trials (about 2.4 deg yaw
@@ -133,6 +134,12 @@ MIN_FACE_POINTS = 10
 # Two targets' candidates are the same face when their centres are closer than this fraction
 # of the smaller target width
 SAME_FACE_FRACTION = 0.5
+# A run split into two adjacent targets' windows must show their listed reflectivity contrast:
+# when the listed reflectivities differ by at least SPLIT_MIN_CONTRAST but the median return
+# strengths of the two windows do not, the run is one face (e.g. a bright target's run widened by
+# blooming and beam footprint, with the dim neighbour unseen) and is not split. Each window needs
+# this many points of its own for the comparison; with fewer, the neighbour is not on the run.
+PAIR_CONTRAST_MIN_POINTS = 10
 
 # --- Crop handed to the plane fit, and the context view ------------------------------------
 CROP_MARGIN = 0.15           # m; added around the face laterally and vertically
@@ -145,6 +152,26 @@ def _listed_centre(cfg: dict) -> np.ndarray:
 
 def _wrap(angle):
     return (angle + np.pi) % (2 * np.pi) - np.pi
+
+
+def _pair_contrast_ok(cfg, cfg_n, mine, theirs, run_u, run_strength) -> bool:
+    """False when two targets listed with clearly different reflectivities (ratio at least
+    SPLIT_MIN_CONTRAST) show no such return-strength contrast between their windows (lo, hi)
+    on a run, or one window has under PAIR_CONTRAST_MIN_POINTS points of its own. True when
+    it cannot be judged: no return-strength field, a reflectivity not listed, or similar ones."""
+    refl, refl_n = cfg.get("reflectivity"), cfg_n.get("reflectivity")
+    if run_strength is None or run_u is None or not refl or not refl_n:
+        return True
+    if max(refl, refl_n) < SPLIT_MIN_CONTRAST * min(refl, refl_n):
+        return True
+    in_mine = (run_u >= mine[0]) & (run_u <= mine[1])
+    in_theirs = (run_u >= theirs[0]) & (run_u <= theirs[1])
+    a, b = run_strength[in_mine & ~in_theirs], run_strength[in_theirs & ~in_mine]
+    a, b = a[a > 0], b[b > 0]
+    if min(len(a), len(b)) < PAIR_CONTRAST_MIN_POINTS:
+        return False
+    bright, dim = (np.median(a), np.median(b)) if refl > refl_n else (np.median(b), np.median(a))
+    return bool(bright >= SPLIT_MIN_CONTRAST * dim)
 
 
 def _robust_sigma(values: np.ndarray) -> float:
@@ -291,6 +318,8 @@ class BagTargetLocator:
         ch = channel_field(cloud.point_data.keys())
         self.lines = (np.asarray(cloud.point_data[ch])[keep] if ch
                       else elevation_scan_lines(self.pts))
+        strength = reflectivity_field(cloud.point_data.keys())
+        self.strength = np.asarray(cloud.point_data[strength], dtype=float)[keep] if strength else None
 
     # --- public -----------------------------------------------------------------------------
     def locate_all(self) -> dict:
@@ -539,7 +568,9 @@ class BagTargetLocator:
         u_lo, u_hi = cd.u_min, cd.u_max
         face_idx = cd.idx
         if neighbours and u_hi - u_lo > 1.5 * w:
-            window = self._pair_window(name, neighbours, u_lo, u_hi)
+            on_run = np.isin(sel_idx, cd.idx)
+            window = self._pair_window(name, neighbours, u_lo, u_hi, u[on_run],
+                                       None if self.strength is None else self.strength[sel_idx[on_run]])
             if window is not None:
                 u_lo, u_hi = window
                 on_end = np.isin(sel_idx, cd.idx) & (u >= u_lo) & (u <= u_hi)
@@ -558,13 +589,17 @@ class BagTargetLocator:
             confident=cd.width >= CONFIDENT_WIDTH_FRACTION * w_exp, cost=cd.cost, size_w=w,
             face_mid=(face_pts.min(axis=0) + face_pts.max(axis=0)) / 2.0)
 
-    def _pair_window(self, name, neighbours, u_lo, u_hi) -> tuple[float, float] | None:
+    def _pair_window(self, name, neighbours, u_lo, u_hi, run_u=None,
+                     run_strength=None) -> tuple[float, float] | None:
         """(lo, hi) lateral window of target `name` on a run [u_lo, u_hi] holding it and an
         adjacent target side by side: target-wide, centred as near its predicted centre (u = 0)
         as the run allows. None when the nearest neighbour's window, placed the same way about
         its own predicted position, overlaps it by over SAME_FACE_FRACTION of the smaller width:
         the run is too narrow to hold both faces (e.g. a bright face plus a few returns from a
-        dim neighbour)."""
+        dim neighbour). Also None when the two windows' return strengths lack the targets'
+        listed reflectivity contrast (see _pair_contrast_ok): one face spans the run.
+
+        :param run_u, run_strength: lateral offset and return strength of the run's points"""
         cfg = self.targets[name]
         w = cfg["size"][0]
         c = _listed_centre(cfg)
@@ -585,6 +620,8 @@ class BagTargetLocator:
         mine, theirs = window(0.0, w), window(lateral[nearest], w_n)
         overlap = min(mine[1], theirs[1]) - max(mine[0], theirs[0])
         if overlap > SAME_FACE_FRACTION * min(w, w_n):
+            return None
+        if not _pair_contrast_ok(cfg, self.targets[nearest], mine, theirs, run_u, run_strength):
             return None
         return mine
 

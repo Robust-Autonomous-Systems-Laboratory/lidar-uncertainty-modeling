@@ -707,6 +707,39 @@ def fit_plane_irls(cloud: pv.PolyData, **kwargs):
         return target_cloud, plane_params
 
 
+def fit_selected_points(cloud: pv.PolyData):
+    """Fit every point of a hand-selected face (manual box review): no rectangle trim, depth
+    gate, edge-line or reflectivity filtering, so the user's selection is the face. Range
+    residuals use the plane > ring line > fixed beam fallback of target_range_residuals; a
+    point the ring-line fit cannot use (its channel has too few returns) keeps a NaN residual
+    but is still saved. Returns (cloud with residual fields, plane_params) like fit_plane_irls.
+    Raises TargetFitError when no fit method applies."""
+    pts = cloud.points.astype(float)
+    if len(pts) == 0:
+        raise TargetFitError("no points inside the box")
+    field = channel_field(cloud.point_data.keys())
+    range_residual, method, detail = target_range_residuals(pts, _scan_lines(cloud, pts))
+
+    centroid = pts.mean(axis=0)
+    normal = np.linalg.svd(pts - centroid, full_matrices=False)[2][-1]
+    signed = (pts - centroid) @ normal
+    output_cloud = cloud.copy()
+    output_cloud.point_data["residuals"] = np.abs(signed)
+    output_cloud.point_data["plane_distance"] = signed
+    output_cloud.point_data["range_residual"] = range_residual
+    n_nan = int(np.isnan(range_residual).sum())
+    detail += f"; all {len(pts)} box pts kept (no face filtering)"
+    if n_nan:
+        detail += f", {n_nan} without a residual (channel too sparse for a line fit)"
+    plane_params = {
+        "centroid": centroid, "normal": normal, "rmse": float(np.sqrt(np.mean(signed ** 2))),
+        "fit_method": method, "fit_detail": detail, "channel_field": field or "elevation",
+        "depth_gate": float("nan"), "noise_sigma": float("nan"),
+        "dropped_scan_lines": 0, "clutter_scan_lines": 0,
+    }
+    return output_cloud, plane_params
+
+
 def _fit_plane_irls_once(
     cloud: pv.PolyData,
     loss_function: str = "tukey",

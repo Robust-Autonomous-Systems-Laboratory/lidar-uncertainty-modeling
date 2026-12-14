@@ -380,7 +380,8 @@ def failures_table(failures: pd.DataFrame, s: dict, label: str = "") -> list:
         "points, so the same face was saved for both and neither trial is used. Trials with the same reason "
         "are grouped.", s["body"]),
         Spacer(1, 3)]
-    kind_labels = {"fit_failed": "No fit", "no_target_points": "No target points", "shared_points": "Shared face"}
+    kind_labels = {"fit_failed": "No fit", "no_target_points": "No target points", "shared_points": "Shared face",
+                   "manual_skip": "Skipped in review"}
     rows = [["Target", "LiDAR", "Trials", "Failure", "Reason"]]
     grouped = failures.fillna("").groupby(["target", "lidar_id", "failure_kind", "reason"], sort=False)["trial_id"]
     for (target, lidar, kind, reason), trials in sorted(grouped, key=lambda g: (natural_key(g[0][0]),
