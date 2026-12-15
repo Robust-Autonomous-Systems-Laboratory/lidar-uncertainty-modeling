@@ -1,0 +1,49 @@
+{
+  "lidar_id": "ruby",
+  "target": "target11",
+  "trial": 2,
+  "box_centre_xyz": [
+    99.5116,
+    -10.1537,
+    3.3361
+  ],
+  "box_axes_depth_width_height": [
+    [
+      0.972929,
+      -0.093051,
+      0.211543
+    ],
+    [
+      0.095206,
+      0.995458,
+      -0.0
+    ],
+    [
+      -0.210582,
+      0.02014,
+      0.977369
+    ]
+  ],
+  "box_size_m": [
+    0.2683,
+    1.0253,
+    1.2786
+  ],
+  "box_bounds_xyz": [
+    99.1977,
+    99.8256,
+    -10.6894,
+    -9.618,
+    2.6829,
+    3.9893
+  ],
+  "flagged_for": [
+    "side by side with target12"
+  ],
+  "points": 6020,
+  "fit_method": "plane",
+  "fit_detail": "aspect 0.84; all 6020 box pts kept (no face filtering); face selected with a manual box",
+  "trial_pose": "pose: yaw -5.77\u00b0, pitch +2.09\u00b0 (offsets +0.05 m lateral, -0.29 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_24_2026/test2_ruby.bag",
+  "recorded": "2026-12-15T11:58:44"
+}

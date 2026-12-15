@@ -1,0 +1,49 @@
+{
+  "lidar_id": "iris",
+  "target": "target12",
+  "trial": 12,
+  "box_centre_xyz": [
+    100.0474,
+    -1.445,
+    0.5708
+  ],
+  "box_axes_depth_width_height": [
+    [
+      0.998714,
+      -0.021899,
+      0.045724
+    ],
+    [
+      0.021771,
+      0.999758,
+      0.003299
+    ],
+    [
+      -0.045785,
+      -0.002299,
+      0.998949
+    ]
+  ],
+  "box_size_m": [
+    0.2732,
+    1.379,
+    0.8677
+  ],
+  "box_bounds_xyz": [
+    99.8761,
+    100.2187,
+    -2.1383,
+    -0.7516,
+    0.1289,
+    1.0127
+  ],
+  "flagged_for": [
+    "side by side with target11"
+  ],
+  "points": 3088,
+  "fit_method": "plane",
+  "fit_detail": "aspect 0.81; all 3088 box pts kept (no face filtering); face selected with a manual box",
+  "trial_pose": "pose: yaw +0.09\u00b0, pitch +0.32\u00b0 (offsets -0.10 m lateral, -0.13 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/sept_28_2026/test12_iris.bag",
+  "recorded": "2026-12-15T11:24:57"
+}

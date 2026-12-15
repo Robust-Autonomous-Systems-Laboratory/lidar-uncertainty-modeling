@@ -1,0 +1,49 @@
+{
+  "lidar_id": "vlp32_strongest",
+  "target": "target4",
+  "trial": 21,
+  "box_centre_xyz": [
+    29.6827,
+    -4.9391,
+    -0.3507
+  ],
+  "box_axes_depth_width_height": [
+    [
+      0.986253,
+      -0.165241,
+      0.0
+    ],
+    [
+      0.165241,
+      0.986253,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "box_size_m": [
+    0.4161,
+    0.4503,
+    0.5529
+  ],
+  "box_bounds_xyz": [
+    29.4403,
+    29.9251,
+    -5.1955,
+    -4.6826,
+    -0.6271,
+    -0.0743
+  ],
+  "flagged_for": [
+    "range step 5.956 cm, 17 of 27 pixels nearer than the rest (pixel RMS 1.565 cm about a plane, 0.4398 cm with the step)"
+  ],
+  "points": 3784,
+  "fit_method": "plane",
+  "fit_detail": "aspect 0.88; all 3784 box pts kept (no face filtering); face selected with a manual box",
+  "trial_pose": "pose: yaw +0.79\u00b0, pitch -0.44\u00b0 (offsets -0.02 m lateral, -0.14 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/oct_14_2026/test21_vlp32_strongest.bag",
+  "recorded": "2026-12-15T12:17:41"
+}

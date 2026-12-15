@@ -1,0 +1,49 @@
+{
+  "lidar_id": "ouster_2048x10",
+  "target": "target11",
+  "trial": 18,
+  "box_centre_xyz": [
+    99.9709,
+    0.6891,
+    0.7166
+  ],
+  "box_axes_depth_width_height": [
+    [
+      0.999966,
+      0.008229,
+      0.0
+    ],
+    [
+      -0.008229,
+      0.999966,
+      0.0
+    ],
+    [
+      0.0,
+      -0.0,
+      1.0
+    ]
+  ],
+  "box_size_m": [
+    0.5179,
+    1.1215,
+    0.2022
+  ],
+  "box_bounds_xyz": [
+    99.7074,
+    100.2344,
+    0.1262,
+    1.2519,
+    0.6155,
+    0.8177
+  ],
+  "flagged_for": [
+    "side by side with target12"
+  ],
+  "points": 908,
+  "fit_method": "ring_line",
+  "fit_detail": "1 channel(s); plane rejected: plane through the points is edge-on to the sensor (incidence 90 deg > 75); all 908 box pts kept (no face filtering); face selected with a manual box",
+  "trial_pose": "pose: yaw +0.70\u00b0, pitch +0.61\u00b0 (offsets -0.13 m lateral, -0.22 m vertical) from 8 target(s)",
+  "bag": "/media/quin/onion/NIST/12_target_test/oct_5_2026/test18_ouster_2048x10.bag",
+  "recorded": "2026-12-15T11:54:04"
+}

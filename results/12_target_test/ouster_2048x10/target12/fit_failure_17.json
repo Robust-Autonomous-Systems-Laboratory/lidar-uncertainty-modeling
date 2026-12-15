@@ -1,0 +1,10 @@
+{
+  "lidar_id": "ouster_2048x10",
+  "target": "target12",
+  "trial": 17,
+  "failure_kind": "manual_skip",
+  "reason": "skipped in manual box review (flagged: side by side with target11)",
+  "trial_pose": "pose: yaw +2.86\u00b0, pitch +0.40\u00b0 (offsets -0.09 m lateral, -0.22 m vertical) from 7 target(s) (1 inconsistent target(s) ignored: target8)",
+  "bag": "/media/quin/onion/NIST/12_target_test/oct_5_2026/test17_ouster_2048x10.bag",
+  "recorded": "2026-12-15T11:53:44"
+}
